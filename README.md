@@ -195,6 +195,9 @@ Common keys:
 | `page-headers`               | `None`, `Simple`, `Titles`                           |
 | `marking`                    | Banner (e.g. a classification line) at the top and foot of every page |
 | `running-marking`            | `false` keeps the marking off the page tops and feet |
+
+Tables are measured with the font's metrics: a table too wide for the page gets columns sized to their text,
+a smaller font if even the longest words do not fit, and ragged lines; a table that fits is set at its natural widths.
 | `contents`                   | Generate table of contents                           |
 | `optimize-pages`             | Lout's page-breaking optimizer                       |
 

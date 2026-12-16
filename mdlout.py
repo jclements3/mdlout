@@ -467,7 +467,9 @@ def _convert_inline_inner(text: str) -> str:
         _needs_svgmacros = True
         return _ph_put('@Math { "' + _lout_string_encode(body) + '" }')
     result = re.sub(
-        r'(?<![\$\\])\$(?!\$)([^\$\n]+?)(?<!\\)\$(?!\$)',
+        # pandoc's rule: the opening $ is followed by a non-space, the closing $ follows a non-space and is not
+        # followed by a digit, so "$185,000 and $265,000" stays two dollar amounts.
+        r'(?<![\$\\])\$(?![\$\s])([^\$\n]*?[^\$\s\\])\$(?![\$\d])',
         _math_dollar_repl,
         result,
     )
@@ -988,7 +990,13 @@ def parse_markdown(text: str) -> list[Block]:
             if _indent_level(cl) < 4 and _FENCED_START_RE.match(cs):
                 break
             if _BULLET_RE.match(cl) or _NUMBERED_RE.match(cl) or _TASK_RE.match(cl):
-                break
+                # A wrapped line that happens to start with "- " ("M merge or apply,\n- none).") stays in the
+                # paragraph, as pandoc keeps it: a dash item interrupts a paragraph only after a colon, or when it
+                # does not read as the sentence going on (it starts with a capital, a digit, code, a link or a mark).
+                if not (para_lines and _BULLET_RE.match(cl) and not _TASK_RE.match(cl)
+                        and not para_lines[-1].rstrip().endswith(':')
+                        and re.match(r'^\s*[-*+]\s+[a-z(),;]', cl)):
+                    break
             if _BLOCKQUOTE_RE.match(cs):
                 break
             if _TABLE_ROW_RE.match(cs) or _GRID_TABLE_BORDER_RE.match(cs):
@@ -1247,14 +1255,16 @@ _DOC_TYPES = {
 
 def _marking_setup_opts(frontmatter: dict) -> list[str]:
     """Running marking: a `marking:` front-matter value (e.g. a classification or handling banner) printed centred
-    at the top and the foot of every page, the first included, with the page number above the foot marking.
+    at the top and the foot of every page, the first included, with the page number at the right of the foot marking.
+    Each stays one line high: a two-line page top or foot throws the columns of a table set in given widths off the
+    page when the table breaks across pages.
     `running-marking: false` keeps the marking where the document puts it and nowhere else."""
     mark = str(frontmatter.get('marking') or '').strip()
     if not mark or str(frontmatter.get('running-marking', 'true')).strip().lower() in ('false', 'no', 'off', '0'):
         return []
     m = lout_escape(mark)
     top = f'@Centre {{ {m} }}'
-    foot = f'{{ @Centre {{ - @PageNum - }} //0.6v @Centre {{ {m} }} }}'
+    foot = f'{{ |0.5rt {{ {m} }} |1rt {{ @PageNum }} }}'
     first_foot = f'@Centre {{ {m} }}'
     return [f'  @OddTop {{ {top} }}', f'  @EvenTop {{ {top} }}',
             f'  @StartOddTop {{ {top} }}', f'  @StartEvenTop {{ {top} }}',
@@ -1521,6 +1531,7 @@ def generate_lout(blocks: list[Block], frontmatter: dict | None = None) -> str:
     # then reads that flag to decide whether to @SysInclude { svgmacros }.
     global _needs_svgmacros
     _needs_svgmacros = False
+    _set_table_ctx(fm)
 
     body_parts: list[str] = []
     if doc_type in ('report', 'book'):
@@ -1690,7 +1701,8 @@ def _block_to_lout(block: Block) -> str:
             return f'@PP\n{convert_inline(block.content)}'
         case BlockType.HEADING:
             level = min(block.level, 6)
-            return f'{_HEADING_GAP[level]}\n@Display {_HEADING_FONTS[level]} {{ {_heading_inline(block.content)} }}'
+            # @OneRow: a heading of two lines is never split by a page break
+            return f'{_HEADING_GAP[level]}\n@Display {_HEADING_FONTS[level]} {{ @OneRow {{ {_heading_inline(block.content)} }} }}'
         case BlockType.CODE_BLOCK:
             # In HTML mode, route language-tagged code blocks through
             # @SVG so the actual <pre><code class="language-X"> reaches
@@ -1816,6 +1828,175 @@ def _list_to_lout(block: Block, cmd: str) -> str:
     return '\n'.join(parts)
 
 
+# ---------------------------------------------------------------------------
+# Table column widths
+# ---------------------------------------------------------------------------
+# Left to itself, @Tbl gives the wide columns of a many-column table a common width, so a column of short numbers
+# gets as much room as a column of sentences, words are hyphenated every few letters, and a word wider than its column
+# is squeezed sideways until it prints over its neighbour. mdlout measures each column with the font's metrics (as a
+# browser's automatic table layout does): a table that fits is left alone; one that does not gets widths between each
+# column's longest word and its longest line, a smaller font when even the longest words do not fit, and ragged lines.
+
+_table_ctx: dict = {}            # text width and font of the document being converted; set by generate_lout
+_afm_cache: dict = {}
+
+
+def _lout_font_dirs() -> list[Path]:
+    here = Path(__file__).resolve().parent
+    dirs = [here / 'lout' / 'font', Path.home() / '.local' / 'lib' / 'lout' / 'font']
+    for g in ('/usr/local/share/lout*/lib/font', '/usr/local/lib/lout/font', '/usr/share/lout/font'):
+        dirs += [Path(x) for x in sorted(__import__('glob').glob(g))]
+    return [d for d in dirs if d.is_dir()]
+
+
+def _afm_widths(family: str, face: str) -> dict | None:
+    """Advance widths (1/1000 em, by character) of a Lout font, read from its metrics file; None if not found."""
+    key = (family, face)
+    if key in _afm_cache:
+        return _afm_cache[key]
+    widths = None
+    for d in _lout_font_dirs():
+        defs = d.parent / 'data' / 'fontdefs.ld'
+        metrics = None
+        if defs.is_file():
+            txt = defs.read_text(errors='replace')
+            m = re.search(r'@Family\s*\{\s*' + re.escape(family) + r'\s*\}\s*@Face\s*\{\s*' + re.escape(face)
+                          + r'\s*\}.*?@Metrics\s*\{\s*(\S+)\s*\}', txt, re.S)
+            metrics = m.group(1) if m else None
+        metrics = metrics or {('Times', 'Base'): 'Ti-Rm', ('Times', 'Bold'): 'Ti-Bd', ('Helvetica', 'Base'): 'He-Rm',
+                              ('Helvetica', 'Bold'): 'He-Bd', ('Courier', 'Base'): 'Co-Rm'}.get(key)
+        f = d / metrics if metrics else None
+        if f and f.is_file():
+            widths = {}
+            for line in f.read_text(errors='replace').splitlines():
+                m = re.match(r'C\s+(\d+)\s*;\s*WX\s+(\d+)', line)
+                if m and int(m.group(1)) >= 0:
+                    widths[chr(int(m.group(1)))] = int(m.group(2))
+            break
+    _afm_cache[key] = widths
+    return widths
+
+
+def _text_pt(text: str, widths: dict | None, size: float) -> float:
+    if not widths:
+        return len(text) * 0.5 * size
+    default = widths.get('n', 500)
+    return sum(widths.get(ch, default) for ch in text) * size / 1000.0
+
+
+def _cell_runs(md: str) -> list[tuple[str, bool]]:
+    """A cell's text as (run, is_code) pieces: Markdown marks and link targets removed."""
+    md = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', md)
+    runs = []
+    for i, piece in enumerate(re.split(r'`+', md)):
+        if i % 2:
+            runs.append((piece, True))
+        else:
+            runs.append((re.sub(r'\\(.)', r'\1', re.sub(r'(\*\*|__|\*|(?<!\w)_|_(?!\w)|<br\s*/?>)', ' ', piece)), False))
+    return runs
+
+
+def _length_pt(v: str, size: float) -> float | None:
+    m = re.match(r'^\s*([\d.]+)\s*([cipmfv])\s*$', str(v))
+    if not m:
+        return None
+    n, u = float(m.group(1)), m.group(2)
+    return n * {'c': 28.3465, 'i': 72.0, 'p': 1.0, 'm': 12.0, 'f': size, 'v': size * 1.2}[u]
+
+
+def _set_table_ctx(fm: dict) -> None:
+    font = str(fm.get('font') or 'Times Base 12p').split()
+    size = 12.0
+    if font and re.match(r'^[\d.]+p$', font[-1]):
+        size = float(font[-1][:-1]); font = font[:-1]
+    family = font[0] if font else 'Times'
+    face = font[1] if len(font) > 1 else 'Base'
+    pw, ph = _page_size_pt(str(fm.get('page') or 'A4'), str(fm.get('orientation') or ''))
+    if fm.get('page-width'):
+        pw = _length_pt(fm['page-width'], size) or pw
+    left = _length_pt(fm.get('left-margin', '2.5c'), size) or 70.87
+    right = _length_pt(fm.get('right-margin', '2.5c'), size) or 70.87
+    width = pw - left - right
+    try:
+        cols = int(str(fm.get('columns') or 1))
+    except ValueError:
+        cols = 1
+    if cols > 1:
+        gap = _length_pt(fm.get('column-gap', '1c'), size) or 28.35
+        width = (width - gap * (cols - 1)) / cols
+    _table_ctx.clear()
+    top = _length_pt(fm.get('top-margin', '2.5c'), size) or 70.87
+    foot = _length_pt(fm.get('foot-margin', '2.5c'), size) or 70.87
+    _table_ctx.update(width=width, size=size, family=family, face=face, height=ph - top - foot - 4 * size)
+
+
+def _table_widths(rows: list[list[str]], num_cols: int, has_header: bool):
+    """(widths in points, font size change in points, ragged, cell margin) for a table, or None to leave it to Lout."""
+    if not _table_ctx or str(_table_ctx.get('family')) not in ('Times', 'Helvetica', 'Palatino', 'Schoolbook',
+                                                               'Bookman', 'Courier', 'Avantgarde', 'Optima'):
+        return None
+    # math and pictures are not measured here: such a table is left to Lout
+    if any(re.search(r'(?<![\$\\])\$(?![\$\s])[^\$\n]*?[^\$\s\\]\$(?![\$\d])|\\\(|!\[|\$\$', c)
+           for row in rows for c in row):
+        return None
+    fam, size0 = _table_ctx['family'], _table_ctx['size']
+    # the rules between and around the columns, and room to spare: a table that fills the line to the last point can
+    # come out of Lout with every column after the first pushed off the page
+    avail = _table_ctx['width'] - (num_cols + 1) * 0.05 * size0 - 6.0
+    base, bold, code = _afm_widths(fam, _table_ctx['face']), _afm_widths(fam, 'Bold'), _afm_widths('Courier', 'Base')
+
+    def measure(size, margin):
+        lo, hi = [0.0] * num_cols, [0.0] * num_cols
+        for ri, row in enumerate(rows):
+            for ci in range(num_cols):
+                cell = row[ci] if ci < len(row) else ''
+                w = bold if has_header and ri == 0 else base
+                line, longest = 0.0, 0.0
+                for run, is_code in _cell_runs(cell):
+                    fw = code if is_code else w
+                    line += _text_pt(run, fw, size)
+                    for word in (run.split() if not is_code else run.split(' ')):
+                        longest = max(longest, _text_pt(word, fw, size))
+                lo[ci], hi[ci] = max(lo[ci], longest), max(hi[ci], line)
+        return [x + margin for x in lo], [x + margin for x in hi]
+
+    normal = 1.2 * size0 + 0.05 * size0 + 3.0      # 0.6f each side (of the document's font), the rule, slack
+    narrow = 2 * 2.0 + 0.05 * size0 + 3.0          # 2p each side, for a table of many columns
+    lo, hi = measure(size0, normal)
+    if sum(hi) <= avail:
+        return hi, 0, True, None        # every cell on one line: the natural widths, given so the pieces line up
+    smallest = max(1, int(size0 * 0.25))
+    tiniest = max(smallest, round(size0 * 0.42))   # a matrix of many narrow columns may go down to 58% of the body size
+    tries = [(d, normal, None) for d in range(0, smallest + 1)] + [(d, narrow, '2p') for d in range(smallest, tiniest + 1)]
+    for delta, margin, mopt in tries:
+        lo, hi = measure(size0 - delta, margin)
+        if sum(lo) <= avail:
+            spare, give = avail - sum(lo), [h - l for h, l in zip(hi, lo)]
+            tot = sum(give) or 1.0
+            return [l + spare * g / tot for l, g in zip(lo, give)], delta, True, mopt
+    # even the longest words do not fit: each column keeps its margin, and the text room left is shared in proportion
+    # to the longest words (Lout hyphenates the rest)
+    room = avail - narrow * num_cols
+    text = [l - narrow for l in lo]
+    tot = sum(text) or 1.0
+    return [narrow + max(room, 0) * t / tot for t in text], tiniest, False, '2p'
+
+
+def _table_height_pt(rows: list[list[str]], num_cols: int, widths: list[float], size: float, margin: float) -> float:
+    """A generous estimate of a table's height in the given column widths: lines per cell from the text's length."""
+    base = _afm_widths(_table_ctx.get('family', 'Times'), _table_ctx.get('face', 'Base'))
+    total = 0.0
+    for row in rows:
+        lines = 1
+        for ci in range(num_cols):
+            cell = row[ci] if ci < len(row) else ''
+            text = ''.join(r for r, _ in _cell_runs(cell))
+            room = max(widths[ci] - margin, 1.0)
+            lines = max(lines, int(_text_pt(text, base, size) * 1.25 / room) + 1)
+        total += lines * size * 1.25 + 0.6 * _table_ctx['size'] + 1.0
+    return total
+
+
 def _table_to_lout(block: Block) -> str:
     if not block.rows:
         return ''
@@ -1826,19 +2007,25 @@ def _table_to_lout(block: Block) -> str:
     # (:---/:---:/---:). Missing entries default to left.
     aligns = block.meta.get('aligns', []) or []
     cols = [chr(ord('A') + i) for i in range(min(num_cols, 26))]
+    fit = _table_widths(block.rows, num_cols, has_header) if num_cols <= 26 else None
     fmt_parts = []
     for idx, c in enumerate(cols[:num_cols]):
         a = aligns[idx] if idx < len(aligns) else ''
+        opts = ''
+        if fit:
+            widths, delta, ragged, mopt = fit
+            opts = f' width {{ {widths[idx]:.1f}p }}' + (f' font {{ -{delta}p }}' if delta else '') \
+                   + (f' marginhorizontal {{ {mopt} }}' if mopt else '') \
+                   + (' break { ragged nohyphen 1.2fx }' if ragged else ' break { hyphen 1.2fx }')
         if a in ('right', 'ctr'):
-            fmt_parts.append(f'@Cell {c} indent {{ {a} }}')
+            fmt_parts.append(f'@Cell{opts} {c} indent {{ {a} }}')
         else:
             # left is Lout's default -- omit the option to keep the
             # snippet small and the diff vs. pre-alignment output minimal.
-            fmt_parts.append(f'@Cell {c}')
+            fmt_parts.append(f'@Cell{opts} {c}')
     fmt = ' | '.join(fmt_parts)
 
-    parts = ['@LP', '@DP', '@Tbl', f'  rule {{ yes }}', f'  aformat {{ {fmt} }}', '{']
-    for ri, row in enumerate(block.rows):
+    def row_lout(ri, row):
         padded = row + [''] * (num_cols - len(row))
         bold = has_header and ri == 0
         cells = []
@@ -1847,8 +2034,34 @@ def _table_to_lout(block: Block) -> str:
             if bold:
                 val = f'@B {{ {val} }}'
             cells.append(f'{cols[ci]} {{ {val} }}')
-        parts.append(f'@Rowa {" ".join(cells)}')
-    parts.append('}')
+        return f'@Rowa {" ".join(cells)}'
+
+    head = ['@Tbl', f'  rule {{ yes }}', f'  aformat {{ {fmt} }}', '{']
+    if not fit:
+        parts = ['@LP', '@DP'] + head + [row_lout(ri, row) for ri, row in enumerate(block.rows)] + ['}']
+    else:
+        # A table that moves whole to the next page (its first row does not fit at the foot of this one) can come out
+        # of Lout with every column after the first pushed off the page, unless it is enclosed in @OneCol, which also
+        # keeps it from breaking across pages. So the table is set as a stack of short pieces, each in @OneCol, in the
+        # same widths and touching: it reads as one table, and the page may break between pieces.
+        widths, delta, _, mopt = fit
+        margin = (4.0 if mopt else 1.2 * _table_ctx['size']) + 1.0
+        size = _table_ctx['size'] - delta
+        limit = 0.25 * _table_ctx.get('height', 600)
+        pieces, cur, h = [], [], 0.0
+        for ri, row in enumerate(block.rows):
+            rh = _table_height_pt([row], num_cols, widths, size, margin)
+            # the heading row stays with the first row under it
+            if cur and h + rh > limit and not (has_header and len(cur) == 1 and cur[0][0] == 0):
+                pieces.append(cur); cur, h = [], 0.0
+            cur.append((ri, row)); h += rh
+        if cur:
+            pieces.append(cur)
+        parts = ['@LP', '@DP']
+        for pi, piece in enumerate(pieces):
+            if pi:
+                parts.append('//')
+            parts += ['@OneCol {'] + head + [row_lout(ri, row) for ri, row in piece] + ['}', '}']
     if label:
         num = _tab_labels.get(label, '?')
         parts.append(f'@CentredDisplay @B {{ Table {num}. }}')
