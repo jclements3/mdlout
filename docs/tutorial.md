@@ -192,6 +192,8 @@ The keys you reach for most often:
 | `para-gap` | `1.0v` | Vertical gap between paragraphs |
 | `para-indent` | `0f` | First-line indent (0 disables) |
 | `page-headers` | `None`, `Simple`, `Titles` | Running header style |
+| `marking` | `UNCLASSIFIED // FOUO` | Printed at the top and foot of every page |
+| `running-marking` | `false` | Marking only where the document places it |
 | `contents` | `Yes` | Generate a table of contents |
 
 For type-specific keys (`cover` and `section-numbers` for reports;

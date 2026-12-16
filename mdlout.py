@@ -1245,12 +1245,31 @@ _DOC_TYPES = {
 }
 
 
+def _marking_setup_opts(frontmatter: dict) -> list[str]:
+    """Running marking: a `marking:` front-matter value (e.g. a classification or handling banner) printed centred
+    at the top and the foot of every page, the first included, with the page number above the foot marking.
+    `running-marking: false` keeps the marking where the document puts it and nowhere else."""
+    mark = str(frontmatter.get('marking') or '').strip()
+    if not mark or str(frontmatter.get('running-marking', 'true')).strip().lower() in ('false', 'no', 'off', '0'):
+        return []
+    m = lout_escape(mark)
+    top = f'@Centre {{ {m} }}'
+    foot = f'{{ @Centre {{ - @PageNum - }} //0.6v @Centre {{ {m} }} }}'
+    first_foot = f'@Centre {{ {m} }}'
+    return [f'  @OddTop {{ {top} }}', f'  @EvenTop {{ {top} }}',
+            f'  @StartOddTop {{ {top} }}', f'  @StartEvenTop {{ {top} }}',
+            f'  @OddFoot {{ {foot} }}', f'  @EvenFoot {{ {foot} }}',
+            f'  @StartOddFoot {{ {first_foot} }}', f'  @StartEvenFoot {{ {first_foot} }}']
+
+
 def _generate_use_block(clause_name: str, option_map: dict, frontmatter: dict) -> str:
     """Generate a @Use { @ClauseName ... } block from frontmatter values."""
     opts = []
     for fm_key, lout_opt in option_map.items():
         if fm_key in frontmatter:
             opts.append(f'  {lout_opt} {{ {frontmatter[fm_key]} }}')
+    if clause_name == 'DocumentSetup':
+        opts += _marking_setup_opts(frontmatter)
     if opts:
         return f'@Use {{ @{clause_name}\n' + '\n'.join(opts) + '\n}'
     return ''
@@ -1651,6 +1670,19 @@ def _generate_slides_body(blocks: list[Block]) -> list[str]:
     return parts
 
 
+# A heading that carries its own number ("1.2 Scope", "A.3 Terms", "4. Results"): Lout measures a word to its last
+# glyph's ink, so after a digit with a wide right side bearing (Helvetica's "1") the word space all but vanishes
+# ("1.1Purpose"). The number and the title are set apart by a fixed half-em gap instead.
+_HEADING_NUMBER = re.compile(r'^((?:[A-Z]\.)?\d+(?:\.\d+)*\.?)\s+(\S.*)$')
+
+
+def _heading_inline(content: str) -> str:
+    m = _HEADING_NUMBER.match(content.strip())
+    if not m:
+        return convert_inline(content)
+    return f'{convert_inline(m.group(1))} &0.5f {convert_inline(m.group(2))}'
+
+
 def _block_to_lout(block: Block) -> str:
     global _needs_svgmacros, _has_mermaid
     match block.type:
@@ -1658,7 +1690,7 @@ def _block_to_lout(block: Block) -> str:
             return f'@PP\n{convert_inline(block.content)}'
         case BlockType.HEADING:
             level = min(block.level, 6)
-            return f'{_HEADING_GAP[level]}\n@Display {_HEADING_FONTS[level]} {{ {convert_inline(block.content)} }}'
+            return f'{_HEADING_GAP[level]}\n@Display {_HEADING_FONTS[level]} {{ {_heading_inline(block.content)} }}'
         case BlockType.CODE_BLOCK:
             # In HTML mode, route language-tagged code blocks through
             # @SVG so the actual <pre><code class="language-X"> reaches

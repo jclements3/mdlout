@@ -193,6 +193,8 @@ Common keys:
 | `heading-font`, `fixed-font` | Override fonts for headings and code                 |
 | `columns`                    | Number of columns                                    |
 | `page-headers`               | `None`, `Simple`, `Titles`                           |
+| `marking`                    | Banner (e.g. a classification line) at the top and foot of every page |
+| `running-marking`            | `false` keeps the marking off the page tops and feet |
 | `contents`                   | Generate table of contents                           |
 | `optimize-pages`             | Lout's page-breaking optimizer                       |
 
