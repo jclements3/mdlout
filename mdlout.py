@@ -2072,6 +2072,41 @@ def _table_to_lout(block: Block) -> str:
 # Lout / ps2pdf runner
 # ---------------------------------------------------------------------------
 
+# Lout reads its input as bytes in the font's encoding vector (maps/LtLatin1.LCM): Adobe Latin-1, with the
+# typographic marks Latin-1 lacks at 128-143. A Markdown file is UTF-8, so its bytes cannot go to Lout as they are:
+# "’" would print as three Latin-1 accents, or as a space (no glyph at 153). Each character is written as the
+# byte that names the same glyph; the PostScript and SVG back ends both print that glyph.
+_LOUT_GLYPH = {
+    '\u2018': '`', '\u2019': "'", '\u02bc': "'", '\u201a': '\x80', '\u201e': '\x81', '\u2026': '\x82',
+    '\u0152': '\x83', '\u0153': '\x84', '\u201c': '\x85', '\u201d': '\x86', '\ufb01': 'fi', '\ufb02': 'fl',
+    '\u2013': '\x89', '\u2014': '\x8a', '\u2022': '\x8b', '\u2020': '\x8c', '\u2021': '\x8d', '\u0192': '\x8e',
+    '\u2044': '\x8f', '\u0131': '\x90', '\u2010': '-', '\u2011': '-', '\u2012': '\x89', '\u2212': '-',
+    '\u00a0': '\xa0', '\u2002': ' ', '\u2003': ' ', '\u2009': ' ', '\u200a': ' ', '\u202f': ' ', '\u200b': '',
+    '\ufeff': '', '\u2032': "'", '\u2033': '\x86', '\u2122': '(TM)', '\u2192': '->', '\u2190': '<-', '\u2264': '<=',
+    '\u2265': '>=', '\u2260': '!=', '\u2248': '~', '\u2713': 'x', '\u2714': 'x', '\u25cf': '\x8b', '\u25aa': '\x8b',
+    '\u25e6': 'o', '\u2023': '\x8b', '\u2043': '-',
+}
+
+
+def _lout_bytes(src: str) -> bytes:
+    """The Lout source as Lout reads it: Latin-1 bytes, each character outside Latin-1 replaced by the byte of the
+    same glyph in Lout's encoding (_LOUT_GLYPH), and one with no glyph there by '?' (said on stderr, once each)."""
+    out, missing = [], {}
+    for ch in src:
+        o = ord(ch)
+        if o < 128 or 160 <= o < 256:
+            out.append(ch)
+        elif ch in _LOUT_GLYPH:
+            out.append(_LOUT_GLYPH[ch])
+        else:
+            out.append('?')
+            missing[ch] = missing.get(ch, 0) + 1
+    if missing:
+        print('  characters with no glyph in the Lout fonts, printed as "?": ' + ', '.join(
+            'U+%04X x%d' % (ord(c), n) for c, n in sorted(missing.items())), file=sys.stderr)
+    return ''.join(out).encode('latin-1')
+
+
 def _find_lout_bin(explicit: str | None) -> str:
     """Locate the lout binary."""
     if explicit:
@@ -3711,8 +3746,8 @@ def _build_once(args) -> str | None:
 
     with tempfile.TemporaryDirectory(prefix='mdlout_') as tmpdir:
         lt_file = os.path.join(tmpdir, f'{input_stem}.lt')
-        with open(lt_file, 'w', encoding='utf-8') as f:
-            f.write(lout_src)
+        with open(lt_file, 'wb') as f:
+            f.write(_lout_bytes(lout_src))
 
         mydefs_src = None
         if args.mydefs:
