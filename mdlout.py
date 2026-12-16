@@ -60,6 +60,16 @@ def lout_escape(text: str) -> str:
     return _LOUT_SPECIAL.sub(_repl, text)
 
 
+_LONG_WORD = re.compile(r'\S{31,}')
+
+
+def _breakable(escaped: str) -> str:
+    """A long word (a bare address, a path) may break after each slash: Lout cannot break a word, and one wider than
+    the column is squeezed until its letters print over the text beside it. Only the escaped text's own slashes
+    ("/") and commas get the zero-width gap; a <br/> tag, mended after this, is left whole."""
+    return _LONG_WORD.sub(lambda m: re.sub(r'(,|"/")(?=\S)', r'\1 &0p ', m.group(0)) if '<br' not in m.group(0) else m.group(0), escaped)
+
+
 # ---------------------------------------------------------------------------
 # Inline Markdown → Lout conversion
 # ---------------------------------------------------------------------------
@@ -640,7 +650,7 @@ def _convert_inline_inner(text: str) -> str:
         if part.startswith(_PH_PREFIX):
             escaped.append(part)
         else:
-            escaped.append(lout_escape(part))
+            escaped.append(_breakable(lout_escape(part)))
     result = ''.join(escaped)
 
     # Phase 4: Handle <br> and HTML entities in the escaped text
