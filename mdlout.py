@@ -1968,18 +1968,16 @@ _MM_SHAPES = (            # opening, closing, Lout shape: longest openings first
     ('[/', '\\]', '@Box'), ('[\\', '/]', '@Box'), ('>', ']', '@Box'),
     ('[', ']', '@Box'), ('(', ')', '@CurveBox'), ('{', '}', '@Diamond'),
 )
-_MM_ID = r'[A-Za-z0-9_][\w.\-]*'
+# an id: a dash or dot inside it only when a letter or digit follows (so A-->B and n-1-.->x end the id at the arrow)
+_MM_ID = r'\w+(?:[.\-]\w+)*'
 _MM_EDGE = re.compile(
     r'\s*(?P<op>'
-    r'<?-->?\|(?P<l1>[^|]*)\||'              # -->|text|  ---|text|
-    r'<?==>?\|(?P<l2>[^|]*)\||'
-    r'<?-\.->?\|(?P<l3>[^|]*)\||'
-    r'--\s+(?P<l4>[^-][^>]*?)\s+-->|'           # -- text -->
-    r'==\s+(?P<l5>[^=][^>]*?)\s+==>|'
-    r'-\.\s+(?P<l6>[^.]*?)\s+\.->|'
-    r'<-->|<==>|<-\.->|'
-    r'-{2,}[>ox]|={2,}[>ox]|-\.+-?[>ox]?|-{3,}|={3,}|'
-    r'-->|==>|---'
+    r'--\s+(?P<l7>[^-|>][^>|]*?)\s+-{3,}(?![->])|'     # -- text ---   (no arrow; before -- text --> on purpose)
+    r'-\.\s+(?P<l8>[^.|][^>|]*?)\s+\.-(?![->])|'       # -. text .-
+    r'<?--\s+(?P<l4>[^-|>][^>|]*?)\s+-{2,}[>ox]|'      # -- text -->
+    r'<?==\s+(?P<l5>[^=|>][^>|]*?)\s+={2,}[>ox]?|'     # == text ==>
+    r'<?-\.\s+(?P<l6>[^.|][^>|]*?)\s+\.-+[>ox]|'       # -. text .->
+    r'(?:<|[ox](?=-|=))?(?:-{2,}|={2,}|-\.+-|~{3,})[>ox]?(?:\s*\|(?P<l1>[^|]*)\|)?'   # --> --- -.-> ==> <--> ~~~ |text|
     r')\s*')
 
 
@@ -1990,7 +1988,34 @@ def _mm_text(t: str) -> str:
     t = re.sub(r'#(\w+);', lambda m: {'quot': '"', 'amp': '&', 'lt': '<', 'gt': '>', 'nbsp': ' '}.get(m.group(1), m.group(0)), t)
     t = re.sub(r'</?(?:b|strong|i|em|u|span|small|sup|sub)\b[^>]*>', '', t, flags=re.I)
     t = re.sub(r'`', '', t)
-    return t
+    t = re.sub(r'\bfa[bsrlk]?:fa-[\w-]+\s*', '', t)            # a Font Awesome icon: no such font in the PDF
+    return t.strip() if t.strip() else t
+
+
+def _mm_statements(line: str) -> list:
+    """one source line as its statements: split at semicolons and cut at a %% comment, except inside a quoted label,
+    a bracketed label or an entity such as #quot;"""
+    out, cur, quote, depth, i = [], [], False, 0, 0
+    while i < len(line):
+        c = line[i]
+        if c == '"':
+            quote = not quote
+        elif not quote:
+            if c in '[({':
+                depth += 1
+            elif c in '])}':
+                depth = max(0, depth - 1)
+            elif line.startswith('%%', i) and depth == 0:
+                break
+            elif c == ';' and depth == 0 and not re.search(r'#\w+$', ''.join(cur)):
+                out.append(''.join(cur))
+                cur = []
+                i += 1
+                continue
+        cur.append(c)
+        i += 1
+    out.append(''.join(cur))
+    return [x.strip() for x in out if x.strip()]
 
 
 def _mm_node(s: str, nodes: dict, order: list):
@@ -2011,6 +2036,19 @@ def _mm_node(s: str, nodes: dict, order: list):
             if end >= 0:
                 label, shape, rest = body[:end], sh, body[end + len(cl):]
                 break
+    if label is None:                                     # mermaid 11: A@{ shape: diamond, label: "text" }
+        am = re.match(r'@\{((?:"[^"]*"|[^}])*)\}', rest)
+        if am:
+            rest = rest[am.end():]
+            sm = re.search(r'\bshape\s*:\s*([\w-]+)', am.group(1))
+            lm = re.search(r'\blabel\s*:\s*("[^"]*"|[^,]*)', am.group(1))
+            kind = sm.group(1).lower() if sm else 'rect'
+            shape = ('@Diamond' if kind in ('diam', 'diamond', 'decision', 'question', 'hex', 'hexagon', 'prepare')
+                     else '@Circle' if kind in ('circle', 'circ', 'sm-circ', 'small-circle', 'dbl-circ', 'double-circle')
+                     else '@CurveBox' if kind in ('rounded', 'event', 'stadium', 'pill', 'terminal', 'cyl', 'cylinder',
+                                                  'db', 'database', 'das', 'h-cyl', 'lin-cyl')
+                     else '@Box')
+            label = lm.group(1) if lm else (nodes[nid]['label'] if nid in nodes else nid)
     if nid not in nodes:
         nodes[nid] = {'label': nid, 'shape': '@Box', 'style': {}}
         order.append(nid)
@@ -2056,27 +2094,38 @@ def _mm_colour(v: str | None) -> str | None:
 
 def _mermaid_parse(src: str):
     """a flowchart -> (direction, nodes, order, edges), or None when src is not a flowchart"""
-    lines = [l for l in src.replace('\r', '').split('\n')]
+    text = src.replace('\r', '')
+    text = re.sub(r'\A\s*---\n.*?\n---[ \t]*\n', '', text, flags=re.S)   # a YAML front matter (title, config)
     body = []
-    for l in lines:
-        l = re.sub(r'%%.*$', '', l).strip()
-        if l:
-            body.extend(x.strip() for x in l.split(';') if x.strip())
+    for l in text.split('\n'):
+        body.extend(_mm_statements(l))
     if not body:
         return None
-    m = re.match(r'(?:graph|flowchart)\b\s*(TB|TD|BT|LR|RL)?\s*$', body[0], re.I)
+    m = re.match(r'(?:graph|flowchart)\b\s*(TB|TD|BT|LR|RL|<|>|\^|v)?\s*$', body[0], re.I)
     if not m:
         return None
-    direction = (m.group(1) or 'TD').upper()
+    direction = {'<': 'RL', '>': 'LR', '^': 'BT', 'V': 'TD'}.get((m.group(1) or 'TD').upper(), (m.group(1) or 'TD').upper())
     nodes: dict = {}
     order: list = []
     edges: list = []
     classes: dict = {}
+    class_lines: list = []
+    groups: dict = {}                                 # subgraph id -> the nodes named inside it
+    open_groups: list = []
     for st in body[1:]:
         low = st.lower()
-        if low.startswith(('subgraph', 'direction ', 'click ', 'linkstyle ')) or low == 'end':
-            if low.startswith('subgraph'):
-                pass                                  # a group: its nodes are drawn with the rest
+        if low.startswith('subgraph'):
+            # a group: its nodes are drawn with the rest; an arrow to or from the group goes to its first or last node
+            gm = re.match(r'subgraph\s+("[^"]*"|' + _MM_ID + r')?', st, re.I)
+            gid = (gm.group(1) or '').strip('"') if gm else ''
+            open_groups.append(gid or '#%d' % len(groups))
+            groups.setdefault(open_groups[-1], [])
+            continue
+        if low == 'end':
+            if open_groups:
+                open_groups.pop()
+            continue
+        if low.startswith(('direction ', 'click ', 'linkstyle ', 'acctitle', 'accdescr', 'title ')):
             continue
         if low.startswith('style '):
             p = st.split(None, 2)
@@ -2096,9 +2145,7 @@ def _mermaid_parse(src: str):
         if low.startswith('class '):
             p = st.split()
             if len(p) >= 3:
-                for nid in p[1].split(','):
-                    if nid in nodes:
-                        nodes[nid].setdefault('classes', []).append(p[2])
+                class_lines.append((p[1].split(','), p[2]))   # applied at the end: a node may be named later
             continue
         # a chain: A & B --> C -- text --> D
         rest, prev = st, None
@@ -2109,6 +2156,9 @@ def _mermaid_parse(src: str):
                 if not r:
                     break
                 group.append(r[0])
+                for g in open_groups:
+                    if r[0] not in groups[g]:
+                        groups[g].append(r[0])
                 rest = r[1]
                 mm = re.match(r'\s*&\s*', rest)
                 if not mm:
@@ -2124,13 +2174,37 @@ def _mermaid_parse(src: str):
             if not em:
                 break
             op = em.group('op')
-            label = next((em.group(k) for k in ('l1', 'l2', 'l3', 'l4', 'l5', 'l6') if em.group(k)), '') or ''
-            base = op.split('|')[0].strip()
+            key = next((k for k in ('l1', 'l4', 'l5', 'l6', 'l7', 'l8') if em.group(k) is not None), None)
+            label = em.group(key) if key else ''
+            base = op
+            if key:                                   # the arrow itself, without its text (which may hold = or .)
+                s0, s1 = em.span(key)
+                base = em.string[em.start('op'):s0] + em.string[s1:em.end('op')]
+            base = base.replace('|', '').replace(' ', '')
             dashed = '.' in base
             thick = '=' in base
-            arrow = 'both' if base.startswith('<') else 'yes' if ('>' in base or base[-1:] in ('o', 'x')) else 'no'
+            head = base[-1:]
+            both = base[:1] == '<' or (base[:1] in ('o', 'x') and head in ('>', 'o', 'x'))
+            arrow = 'both' if both else 'yes' if head in ('>', 'o', 'x') else 'no'
+            if '~' in base:
+                arrow = 'hidden'                      # ~~~: an invisible link, kept for the ranks only
+            elif head == 'o':
+                arrow += ':circle'
             prev = (group, (_mm_text(label), dashed, thick, arrow))
             rest = rest[em.end():]
+    for ids, c in class_lines:
+        for nid in ids:
+            if nid in nodes:
+                nodes[nid].setdefault('classes', []).append(c)
+    # an arrow to a subgraph goes to its first node, one from it leaves from its last (mermaid draws them to the
+    # group's frame, which is not drawn here); the group's id is then no box of its own
+    for g, members in groups.items():
+        members = [n for n in members if n not in groups]
+        if g in nodes and members and nodes[g]['label'] == g and nodes[g]['shape'] == '@Box':
+            edges = [((members[-1] if a == g else a), (members[0] if b == g else b)) + tuple(rest)
+                     for a, b, *rest in edges]
+            del nodes[g]
+            order.remove(g)
     for nid in nodes:                                 # classDef colours, then the node's own style lines
         st = {}
         for c in nodes[nid].get('classes', []):
@@ -2205,14 +2279,61 @@ def _mermaid_to_lout(src: str) -> str | None:
         layers = layers[::-1]
     tags = {n: 'MN%d' % i for i, n in enumerate(order)}
     horizontal = direction in ('LR', 'RL')
+
+    # each box's text as lines (its own <br> breaks, a long line wrapped near 26 characters) and its estimated size
+    # in em: the drawing's size is estimated from these, as Lout cannot be asked before it sets the page
+    lines = {n: _mm_label_lines(nodes[n]['label']) for n in order}
+
+    def size_em(n):
+        """(width, height) in em of the box with its margins, as box() draws it"""
+        w0 = max(len(_mm_plain(l)) for l in lines[n]) * 0.42 + 0.2
+        h0 = 1.2 * len(lines[n]) - 0.4                # a line's text is about 0.8em high, then 1.2em a line
+        shape = nodes[n]['shape']
+        if shape == '@Circle':
+            d = max(w0, h0) + 0.8
+            return d, d
+        if shape == '@Diamond':
+            mx, my = _mm_diamond_margins(w0, h0)
+            return w0 + 2 * mx, h0 + 2 * my
+        return w0 + 1.6, h0 + 1.6
+
+    labelled = {b for a, b, label, *_ in edges if label}
+
+    def measure(horiz, pt):
+        """the drawing's estimated (width, height) in cm at font size pt, laid out across (horiz) or down"""
+        em = pt * 0.0353
+        gi, gb = (0.5, 1.6) if horiz else (0.8, 1.0)
+        dims = [[size_em(n) for n in layer] for layer in layers]
+        gaps = [(2.2 if horiz else 1.5) if any(n in labelled for n in layer) else gb for layer in layers[1:]]
+        if horiz:
+            w = sum(max(d[0] for d in ds) * em for ds in dims) + sum(gaps)
+            h = max(sum(d[1] for d in ds) * em + gi * (len(ds) - 1) for ds in dims)
+        else:
+            w = max(sum(d[0] for d in ds) * em + gi * (len(ds) - 1) for ds in dims)
+            h = sum(max(d[1] for d in ds) * em for ds in dims) + sum(gaps)
+        return w, h
+
     many = max(len(l) for l in layers)
-    # the size: Lout shrinks a drawing wider than the column to fit (and it stays sharp when zoomed)
     size = '-1p' if (many <= 4 or horizontal) else '-2p' if many <= 6 else '-3p'
+    pt = {'-1p': 11, '-2p': 10, '-3p': 9}[size]
+    # the room: a column of about 15cm (A4, Lout's margins), and a page height less the heading and text around it;
+    # the width is kept a little short of it, as the drawing's size is only estimated
+    room_w, room_h = 14.0, 21.0
+
+    def fit(horiz):
+        w, h = measure(horiz, pt)
+        return min(1.0, room_w / w, room_h / h), w, h
+    f, est_w, est_h = fit(horizontal)
+    # a graph far too wide one way (a wide tree drawn down, a long chain drawn across) is drawn the other way when
+    # that is much bigger on the page: the boxes stay readable instead of shrunk to specks
+    f2 = fit(not horizontal)
+    if f < 0.75 and f2[0] > 1.4 * f:
+        horizontal = not horizontal
+        f, est_w, est_h = f2
 
     def box(n):
         nd = nodes[n]
-        lines = [x for x in re.split(r'<br\s*/?>|\\n', nd['label'], flags=re.I)]
-        txt = ' //0.1c '.join('@Centre { %s }' % (lout_escape(l.strip()) if l.strip() else '@Null') for l in lines)
+        txt = ' //0.1c '.join('@Centre { %s }' % (_mm_inline(l) if l.strip() else '@Null') for l in lines[n])
         st = nd['style']
         opts = []
         fill = _mm_colour(st.get('fill'))
@@ -2231,54 +2352,145 @@ def _mermaid_to_lout(src: str) -> str | None:
         if 'bold' in st.get('font-weight', ''):
             inner = '@B ' + inner
         shape = nd['shape']
-        margin = 'margin { 0.3c }' if shape in ('@Box', '@CurveBox') else 'margin { 0.6c }' if shape == '@Diamond' else 'margin { 0.15c }'
+        if shape == '@Circle':
+            # Lout's circle is as wide as the box it is drawn round: a square box keeps it inside its row
+            d = '%.2ff' % size_em(n)[0]
+            margin = 'margin { 0.15c } hsize { %s } vsize { %s }' % (d, d)
+        elif shape == '@Diamond':
+            # a diamond holds its text when the text's corners are inside its sides: margins from the text's size
+            w0 = max(len(_mm_plain(l)) for l in lines[n]) * 0.42 + 0.2
+            mx, my = _mm_diamond_margins(w0, 1.2 * len(lines[n]) - 0.4)
+            # (Lout's diamond takes one margin all round: its width is set instead, the text centred in it)
+            margin = 'margin { %.2ff } hsize { %.2ff }' % (my, w0 + 2 * mx)
+        else:
+            margin = 'margin { 0.3c }'
         return '%s:: %s %s %s %s' % (tags[n], shape, margin, ' '.join(opts), inner)
 
     gap_in, gap_between = ('0.5c', '1.6c') if horizontal else ('0.8c', '1.0c')
-    # a drawing taller than a page is never placed by Lout (and the text after it is lost): one estimated taller
-    # than the page is scaled down to fit; it stays vector, so it can still be zoomed in to read
-    def lines_of(n):
-        return len(re.split(r'<br\s*/?>|\\n', nodes[n]['label'], flags=re.I))
-    if horizontal:
-        est = max(sum(0.75 + 0.42 * lines_of(n) for n in layer) + 0.5 * (len(layer) - 1) for layer in layers)
+    gap_label = '2.2c' if horizontal else '1.5c'      # room for an arrow's text between the boxes
+
+    # a drawing wider than the column stops Lout ("object too wide": the rest of the document is lost), and one taller
+    # than a page is never placed: one estimated too big is scaled down (it stays vector, so it can be zoomed). Not
+    # Lout's own fit to the column ({} @Scale): the boxes in @Centre leave it no natural width, so it overshoots
+    if f < 1.0:
+        scale = '{ %.3f } @Scale ' % f
     else:
-        est = sum(0.65 + 0.40 * max(lines_of(n) for n in layer) for layer in layers) + 1.0 * (len(layers) - 1)
-    room = 21.0
-    scale = '{ %.3f } @Scale ' % (room / est) if est > room else ''
-    out = ['@CentredDisplay %s{ Helvetica Base %s } @Font @Diag arrowlength { 0.22c } {' % (scale, size)]
+        scale = ''
+    out = ['@CentredDisplay %s{ { Helvetica Base %s } @Font @Diag arrowlength { 0.22c } {' % (scale, size)]
     if horizontal:
         cols = []
-        for layer in layers:
-            cols.append('{ ' + (' //%s ' % gap_in).join('@Centre { %s }' % box(n) for n in layer) + ' }')
-        out.append(('\n||%s\n' % gap_between).join(cols))
+        for i, layer in enumerate(layers):
+            gap = gap_label if any(n in labelled for n in layer) else gap_between
+            # @HContract: the column as wide as its widest box (each @Centre would otherwise take all the width left,
+            # and the drawing would run off the page)
+            # ^//: the column's mark at its middle, and | (not ||) lines the columns up on their marks: each column is
+            # centred on the row instead of hanging from the top
+            items = ['@Centre { %s }' % box(n) for n in layer]
+            mid = len(items) // 2
+            if len(items) % 2 == 0:                   # an even column: its mark on a blank word between the middle two
+                items[mid:mid] = ['{ 0.01c @High 0.01c @Wide { "" } }']
+                half = '%.2fc' % (float(gap_in[:-1]) / 2)
+                gaps = [half if k in (mid, mid + 1) else gap_in for k in range(len(items))]
+            else:
+                gaps = [gap_in] * len(items)
+            body = ''.join(('' if k == 0 else (' ^//%s ' if k == mid else ' //%s ') % gaps[k]) + it
+                           for k, it in enumerate(items))
+            cols.append(('\n|%s\n' % gap if i else '') + '@HContract { ' + body + ' }')
+        out.append(''.join(cols))
     else:
         rows = []
-        for layer in layers:
-            rows.append('@Centre { ' + (' ||%s ' % gap_in).join(box(n) for n in layer) + ' }')
-        out.append(('\n//%s\n' % gap_between).join(rows))
+        for i, layer in enumerate(layers):
+            gap = gap_label if any(n in labelled for n in layer) else gap_between
+            rows.append(('\n//%s\n' % gap if i else '') + '@Centre { ' + (' ||%s ' % gap_in).join(box(n) for n in layer) + ' }')
+        out.append(''.join(rows))
     out.append('//')
+    looped = set()
     for a, b, label, dashed, thick, arrow in edges:
-        if a == b:
+        if arrow == 'hidden':
             continue
-        opts = ['arrow { %s }' % arrow]
-        span = rank.get(b, 0) - rank.get(a, 0)
-        if span != 1 or rank.get(b, 0) == rank.get(a, 0):
-            # not to the next rank (a way back, or past other boxes): a curve that bows out to the side instead of
-            # a line through the boxes between; ways back to one side, long ways forward to the other
-            far = abs(span) if span else 1
-            side = 'acurve' if span <= 0 else 'ccurve'
-            if span == -1 and any(e[0] == b and e[1] == a for e in edges):
-                far = 0.6                                # beside the way forward of a two-way pair
-            opts.append('path { %s } bias { %.1fc }' % (side, min(6.0, 0.6 + 0.9 * (far - 1)) if far >= 1 else 0.6))
+        head, _, style = arrow.partition(':')
+        opts = ['arrow { %s }' % head]
+        if style:
+            opts.append('arrowstyle { %s }' % style)
+        if a == b:
+            if a in looped:
+                continue
+            looped.add(a)
+            # a way from a box back to itself: a small loop beside it (to the right when drawn down, above when across)
+            ends = ('%s@NW' % tags[a], '%s@NE' % tags[a]) if horizontal else ('%s@NE' % tags[a], '%s@SE' % tags[a])
+            opts.append('path { ccurve } bias { 0.35c }')
+        else:
+            ends = (tags[a], tags[b])
+            span = rank.get(b, 0) - rank.get(a, 0)
+            if span != 1 or rank.get(b, 0) == rank.get(a, 0):
+                # not to the next rank (a way back, or past other boxes): a curve that bows out to the side instead of
+                # a line through the boxes between; ways back to one side, long ways forward to the other
+                far = abs(span) if span else 1
+                side = 'acurve' if span <= 0 else 'ccurve'
+                if span == -1 and any(e[0] == b and e[1] == a for e in edges):
+                    far = 0.6                                # beside the way forward of a two-way pair
+                opts.append('path { %s } bias { %.1fc }' % (side, min(6.0, 0.6 + 0.9 * (far - 1)) if far >= 1 else 0.6))
         if dashed:
             opts.append('pathstyle { dashed }')
         if thick:
             opts.append('pathwidth { thick }')
         if label:
-            opts.append('ylabel { { Helvetica Base -1.5p } @Font { %s } }' % lout_escape(label))
-        out.append('@Link from { %s } to { %s } %s' % (tags[a], tags[b], ' '.join(opts)))
-    out.append('}')
+            text = ' //0.05c '.join('@Centre { %s }' % _mm_inline(l) for l in _mm_label_lines(label, 22) if l.strip())
+            if text:
+                opts.append('ylabel { { Helvetica Base -1.5p } @Font { %s } }' % text)
+        out.append('@Link from { %s } to { %s } %s' % (ends[0], ends[1], ' '.join(opts)))
+    out.append('} }')
     return '\n'.join(out)
+
+
+def _mm_diamond_margins(w0: float, h0: float) -> tuple:
+    """a diamond's (horizontal, vertical) margins round text w0 by h0 (any unit) so that the text's corners are
+    inside its sides: w0/W + h0/H <= 1 for the diamond's width W and height H"""
+    my = h0 + 0.5
+    room = 1 - h0 / (h0 + 2 * my)                     # the share of the width left to the text at its corners
+    mx = max(0.6, (w0 / room - w0) / 2 + 0.2)
+    return mx, my
+
+
+def _mm_label_lines(label: str, width: int = 26) -> list:
+    """a label's lines: its own breaks (<br>, \\n), and a long line wrapped at a space near width characters
+    (Lout would otherwise fill the box out to the column, its words spread apart)"""
+    out = []
+    for part in re.split(r'<br\s*/?>|\\n|\n', label, flags=re.I):
+        cur = ''
+        for w in part.split():
+            if cur and len(_mm_plain(cur)) + 1 + len(_mm_plain(w)) > width:
+                out.append(cur)
+                cur = w
+            else:
+                cur = (cur + ' ' + w) if cur else w
+        out.append(cur)
+    # markdown emphasis wrapped onto two lines is closed at the end of the one and opened again on the next
+    for mark in ('**', '*'):
+        on = False
+        for i, l in enumerate(out):
+            if on:
+                l = mark + l
+            n = len(re.findall(re.escape(mark) if mark == '**' else r'(?<!\*)\*(?!\*)', l))
+            on = n % 2 == 1
+            out[i] = l + mark if on else l
+    return out or ['']
+
+
+def _mm_plain(t: str) -> str:
+    """a label line as printed: without its markdown emphasis marks"""
+    return re.sub(r'\*\*(.+?)\*\*|\*(.+?)\*', lambda m: m.group(1) or m.group(2), t)
+
+
+def _mm_inline(t: str) -> str:
+    """a label line as Lout: escaped, with markdown **bold** and *italic* (mermaid's markdown strings) drawn so"""
+    out, pos = [], 0
+    for m in re.finditer(r'\*\*(.+?)\*\*|(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])', t):
+        out.append(lout_escape(t[pos:m.start()]))
+        out.append('@B { %s }' % lout_escape(m.group(1)) if m.group(1) is not None else '@I { %s }' % lout_escape(m.group(2)))
+        pos = m.end()
+    out.append(lout_escape(t[pos:]))
+    return ''.join(out)
 
 
 def _block_to_lout(block: Block) -> str:
