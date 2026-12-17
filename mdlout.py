@@ -21,6 +21,7 @@ import mimetypes
 import os
 import pathlib
 import re
+import html.parser as _html_parser
 import shlex
 import shutil
 import subprocess
@@ -584,6 +585,9 @@ def _convert_inline_inner(text: str) -> str:
     def _link_repl(m: re.Match) -> str:
         link_text = _convert_inline_inner(m.group(1))
         url = m.group(2)
+        if url.strip().startswith('#'):
+            # a place in this document (a Word table of contents): its text; a footnote saying "#scope" helps nobody
+            return _ph_put(link_text)
         return _ph_put(f'{link_text} @FootNote {{ @F {{ {lout_escape(url)} }} }}')
     result = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', _link_repl, result)
 
@@ -655,9 +659,9 @@ def _convert_inline_inner(text: str) -> str:
 
     # Phase 4: Handle <br> and HTML entities in the escaped text
 
-    result = result.replace('<br>', '@LP\n')
-    result = result.replace('<br"/">', '@LP\n')
-    result = result.replace('<br "/">', '@LP\n')
+    result = result.replace('<br>', ' @LLP\n')
+    result = result.replace('<br"/">', ' @LLP\n')
+    result = result.replace('<br "/">', ' @LLP\n')
 
     # HTML entities (after escaping, & became "&", so patterns are "&"entity;)
     _entities = {
@@ -749,7 +753,35 @@ def _is_grid_table_line(line: str) -> bool:
     return bool(_GRID_TABLE_BORDER_RE.match(s)) or (s.startswith('|') and s.endswith('|'))
 
 
+def _clean_converted_markdown(text: str) -> str:
+    """What converters (pandoc from Word) leave in Markdown that is not for the reader, outside code: HTML comments,
+    anchor spans and other span/u/font/div tags (their text kept), pictures given as <img> tags (a picture of a file
+    beside the document: dropped, its alt text kept), links to a place in this document (their text kept, also
+    nested: a Word table of contents), and pandoc's gfm math $`x`$ (as $x$)."""
+    out, code = [], False
+    for part in re.split(r'(?m)^((?:```|~~~).*)$', text):
+        if re.match(r'(?:```|~~~)', part):
+            code = not code
+            out.append(part)
+            continue
+        if code:
+            out.append(part)
+            continue
+        t = re.sub(r'<!--.*?-->', '', part, flags=re.S)
+        t = re.sub(r'<img\b[^>]*?\balt="([^"]*)"[^>]*>', r'\1', t, flags=re.S | re.I)
+        t = re.sub(r'<img\b[^>]*>', '', t, flags=re.S | re.I)
+        t = re.sub(r'</?(?:span|u|font|ins|mark|div)\b[^>]*>', '', t, flags=re.I)
+        t = re.sub(r'\$`([^`\n]+)`\$', r'$\1$', t)
+        prev = None
+        while prev != t:
+            prev = t
+            t = re.sub(r'\[([^\[\]]*)\]\(#[^)\s]*\)', r'\1', t)
+        out.append(t)
+    return ''.join(out)
+
+
 def parse_markdown(text: str) -> list[Block]:
+    text = _clean_converted_markdown(text)
     lines = text.split('\n')
     blocks: list[Block] = []
     i = 0
@@ -844,10 +876,16 @@ def parse_markdown(text: str) -> list[Block]:
             i += 1
             continue
 
-        # Heading (ATX)
+        # Heading (ATX). One with no text ("#", "### ", "# * *" from Word) is dropped; empty emphasis marks
+        # left in a heading by a converter ("* *TABLE OF CONTENTS") are removed
+        if re.match(r'^#{1,6}\s*$', stripped):
+            i += 1
+            continue
         m = _HEADING_RE.match(stripped)
         if m:
-            blocks.append(Block(type=BlockType.HEADING, level=len(m.group(1)), content=m.group(2)))
+            text = re.sub(r'^(?:\*{1,3}\s*\*{1,3}\s*)+|(?:\s*\*{1,3}\s*\*{1,3})+$', '', m.group(2)).strip()
+            if re.search(r'\w', text):
+                blocks.append(Block(type=BlockType.HEADING, level=len(m.group(1)), content=text))
             i += 1
             continue
 
@@ -959,6 +997,14 @@ def parse_markdown(text: str) -> list[Block]:
         # lines indented by 4+ spaces (with blank lines optionally between
         # them) is a code block. The leading 4 spaces are stripped from each
         # line. Trailing blank lines are not included in the block.
+        if _indent_level(line) >= 4 and blocks and blocks[-1].type in (BlockType.BULLET_LIST, BlockType.NUMBERED_LIST) \
+                and re.match(r'[\w*_(\[]', stripped):
+            para = []
+            while i < n and lines[i].strip() and _indent_level(lines[i]) >= 4:
+                para.append(lines[i].strip())
+                i += 1
+            blocks.append(Block(type=BlockType.PARAGRAPH, content=' '.join(para)))
+            continue
         if _indent_level(line) >= 4:
             code_lines: list[str] = []
             pending_blanks: list[str] = []
@@ -987,6 +1033,36 @@ def parse_markdown(text: str) -> list[Block]:
                 content='\n'.join(code_lines),
             ))
             continue
+
+        # An HTML table (pandoc's gfm writes Word tables with merged cells, or with
+        # paragraphs and lists in cells, this way): read into rows of cells and
+        # drawn as any other table, not printed as its tags.
+        if _indent_level(line) < 4 and re.match(r'<table(\s[^>]*)?>', stripped, re.I):
+            tbl_lines: list[str] = []
+            depth, j = 0, i
+            while j < n:
+                tl = lines[j]
+                depth += len(re.findall(r'<table\b', tl, re.I)) - len(re.findall(r'</table\s*>', tl, re.I))
+                tbl_lines.append(tl)
+                j += 1
+                if depth <= 0:
+                    break
+            tbl = _parse_html_table('\n'.join(tbl_lines)) if depth <= 0 else None
+            if depth > 0:
+                tbl_lines = []          # never closed: not a table; read as text below
+            else:
+                i = j
+            if tbl is not None:
+                # a first row of one cell spanning all the columns is the table's title: set above it, in bold
+                first = tbl.rows[0]
+                if len(tbl.rows) > 1 and len(first) > 1 and tbl.meta.get('title_row'):
+                    blocks.append(Block(type=BlockType.PARAGRAPH, content='**%s**' % first[0].replace('**', '')))
+                    tbl.rows = tbl.rows[1:]
+                    tbl.meta['has_header'] = tbl.meta.get('second_th', False)
+                blocks.append(tbl)
+                continue
+            if tbl_lines:
+                continue
 
         # Paragraph
         para_lines = []
@@ -1096,6 +1172,169 @@ def _parse_pipe_table(table_lines: list[str]) -> Block:
         rows=rows,
         meta={'has_header': has_header, 'aligns': aligns},
     )
+
+
+class _HtmlTableReader(_html_parser.HTMLParser):
+    """Rows of cells of an HTML table, each cell as Markdown inline text:
+    <strong>/<b> -> **, <em>/<i> -> *, <u> -> its text, <a href> -> [text](href),
+    <p>, <br>, <li> and the rows of a table inside a cell -> line breaks
+    (<br>), <li> with a bullet. colspan cells are followed by empty cells.
+    <th> cells of the first row(s) make the header."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: list[list[str]] = []
+        self.header_rows = 0
+        self.depth = 0            # table depth: cells of a nested table go into the outer cell
+        self.cell: list[str] | None = None
+        self.cell_th = False
+        self.row_th = True
+        self.span = 1
+        self.rspan = 1
+        self.spans: list[list[int]] = []       # colspan of each cell, per row
+        self.th_rows: list[bool] = []
+        self.pending: dict[int, int] = {}      # column -> rows still covered by a rowspan from above
+        self.href: list[str] = []
+
+    def _put(self, t: str) -> None:
+        if self.cell is not None:
+            self.cell.append(t)
+
+    def _brk(self) -> None:
+        if self.cell is not None and self.cell and not ''.join(self.cell).rstrip().endswith('<br>'):
+            if ''.join(self.cell).strip():
+                self.cell.append('<br>')
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == 'table':
+            self.depth += 1
+            if self.depth > 1:
+                self._brk()
+        elif self.depth > 1 and tag == 'img' and a.get('alt'):
+            self._put(a.get('alt'))
+        elif self.depth > 1:
+            if tag in ('tr', 'p', 'br', 'li', 'div'):
+                self._brk()
+            elif tag in ('td', 'th') and self.cell is not None and ''.join(self.cell).strip() \
+                    and not ''.join(self.cell).rstrip().endswith('<br>'):
+                self.cell.append(' ')
+            elif tag in ('strong', 'b'):
+                self._put('**')
+            elif tag in ('em', 'i'):
+                self._put('*')
+        elif tag == 'tr':
+            self.rows.append([])
+            self.spans.append([])
+            self.row_th = True
+            self._fill()
+        elif tag in ('td', 'th'):
+            if not self.rows:            # a cell before any <tr>: a row of its own
+                self.rows.append([])
+                self.spans.append([])
+            self.cell = []
+            self.cell_th = tag == 'th'
+            try:
+                self.span = max(1, min(50, int(a.get('colspan') or 1)))
+            except ValueError:
+                self.span = 1
+            try:
+                self.rspan = max(1, min(500, int(a.get('rowspan') or 1)))
+            except ValueError:
+                self.rspan = 1
+        elif tag in ('p', 'div', 'br'):
+            self._brk()
+        elif tag == 'li':
+            self._brk()
+            self._put('\u2022 ')
+        elif tag in ('strong', 'b'):
+            self._put('**')
+        elif tag in ('em', 'i'):
+            self._put('*')
+        elif tag == 'a':
+            self.href.append(a.get('href') or '')
+            if self.href[-1]:
+                self._put('[')
+        elif tag == 'img' and a.get('alt'):
+            self._put(a.get('alt'))
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == 'br':
+            self._brk()
+        elif tag == 'img':
+            self.handle_starttag(tag, attrs)
+
+    def _fill(self) -> None:
+        """empty cells where a rowspan from a row above covers the next column of this row"""
+        while self.rows and self.pending.get(len(self.rows[-1]), 0) > 0:
+            c = len(self.rows[-1])
+            self.pending[c] -= 1
+            self.rows[-1].append('')
+            self.spans[-1].append(1)
+
+    def handle_endtag(self, tag):
+        if tag == 'table':
+            self.depth -= 1
+            if self.depth >= 1:
+                self._brk()          # text after a table inside a cell starts a line of its own
+        elif self.depth > 1:
+            if tag in ('strong', 'b'):
+                self._put('**')
+            elif tag in ('em', 'i'):
+                self._put('*')
+        elif tag in ('td', 'th') and self.cell is not None:
+            text = re.sub(r'\s+', ' ', ''.join(self.cell))
+            text = re.sub(r'\s*<br>\s*', '<br>', text)
+            text = re.sub(r'^(<br>)+|(<br>)+$', '', text).strip()
+            text = re.sub(r'\*\*\s*\*\*', '', text).replace('|', '\\|')
+            if self.rows:
+                col = len(self.rows[-1])
+                self.rows[-1].append(text)
+                self.rows[-1].extend([''] * (self.span - 1))
+                self.spans[-1].append(self.span)
+                self.spans[-1].extend([1] * (self.span - 1))
+                if self.rspan > 1:
+                    for k in range(col, col + self.span):
+                        self.pending[k] = self.rspan - 1
+                self.row_th = self.row_th and self.cell_th
+                self._fill()
+            self.cell = None
+        elif tag == 'tr':
+            self.th_rows.append(bool(self.rows and self.rows[-1] and self.row_th))
+            if self.rows and self.rows[-1] and self.row_th and len(self.rows) == self.header_rows + 1:
+                self.header_rows += 1
+        elif tag in ('strong', 'b'):
+            self._put('**')
+        elif tag in ('em', 'i'):
+            self._put('*')
+        elif tag == 'a' and self.href:
+            h = self.href.pop()
+            if h:
+                self._put('](%s)' % h)
+
+    def handle_data(self, data):
+        self._put(data)
+
+
+def _parse_html_table(html_text: str) -> Block | None:
+    r = _HtmlTableReader()
+    try:
+        r.feed(html_text)
+        r.close()
+    except Exception:  # noqa: BLE001 -- a table it cannot read is left out, not a failed document
+        return None
+    keep = [k for k, row in enumerate(r.rows) if row]
+    rows = [r.rows[k] for k in keep]
+    if not rows:
+        return None
+    width = max(len(row) for row in rows)
+    rows = [row + [''] * (width - len(row)) for row in rows]
+    spans = [r.spans[k] if k < len(r.spans) else [] for k in keep]
+    th = [r.th_rows[k] if k < len(r.th_rows) else False for k in keep]
+    title_row = width > 1 and bool(spans[0]) and spans[0][0] >= width and bool(rows[0][0])
+    return Block(type=BlockType.TABLE, rows=rows,
+                 meta={'has_header': r.header_rows > 0, 'title_row': title_row,
+                       'second_th': len(th) > 1 and th[1]})
 
 
 def _parse_grid_table(table_lines: list[str]) -> Block:
@@ -2028,7 +2267,7 @@ def _table_to_lout(block: Block) -> str:
                    + (f' marginhorizontal {{ {mopt} }}' if mopt else '') \
                    + (' break { ragged nohyphen 1.2fx }' if ragged else ' break { hyphen 1.2fx }')
         if a in ('right', 'ctr'):
-            fmt_parts.append(f'@Cell{opts} {c} indent {{ {a} }}')
+            fmt_parts.append(f'@Cell{opts} indent {{ {a} }} {c}')   # options before the column's letter: after it they are printed
         else:
             # left is Lout's default -- omit the option to keep the
             # snippet small and the diff vs. pre-alignment output minimal.
@@ -2098,9 +2337,48 @@ _LOUT_GLYPH = {
 }
 
 
+_LOUT_LINE_MAX = 1500   # Lout reads lines of at most 2047 bytes (MAX_LINE): longer ones are a fatal error
+
+
+def _fold_long_lines(src: str) -> str:
+    """Lines longer than Lout reads, cut at spaces outside quoted strings and before any comment: a line break is
+    white space to Lout as a space is (a long table cell, a long paragraph, a long table row)."""
+    if all(len(line) <= _LOUT_LINE_MAX for line in src.split('\n')):
+        return src
+    out = []
+    verb = False
+    for line in src.split('\n'):
+        if '@Begin' in line and 'Verbatim' in line:
+            verb = True
+        if '@End' in line and 'Verbatim' in line:
+            verb = False
+        while not verb and len(line) > _LOUT_LINE_MAX:
+            cut, q, k = -1, False, 0
+            while k < len(line):
+                c = line[k]
+                if c == '"':
+                    q = not q
+                elif q and c == '\\':
+                    k += 1
+                elif not q and c == '#':
+                    break
+                elif not q and c == ' ' and k <= _LOUT_LINE_MAX:
+                    cut = k
+                elif k > _LOUT_LINE_MAX and cut > 0:
+                    break
+                k += 1
+            if cut <= 0:
+                break
+            out.append(line[:cut])
+            line = line[cut + 1:]
+        out.append(line)
+    return '\n'.join(out)
+
+
 def _lout_bytes(src: str) -> bytes:
     """The Lout source as Lout reads it: Latin-1 bytes, each character outside Latin-1 replaced by the byte of the
     same glyph in Lout's encoding (_LOUT_GLYPH), and one with no glyph there by '?' (said on stderr, once each)."""
+    src = _fold_long_lines(src)
     out, missing = [], {}
     for ch in src:
         o = ord(ch)
