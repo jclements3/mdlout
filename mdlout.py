@@ -5298,16 +5298,165 @@ def _mermaid_to_lout(src: str) -> str | None:
         return None
     body, W, H = cv.lout()
     f = min(1.0, _MM_ROOM_W / W, _MM_ROOM_H / H)
+    global _mermaid_floats
+    if f < 0.33:
+        # far too big for one page at a readable size: cut it into parts across its length (between its boxes),
+        # each part a page high at most, at the tops of the pages that follow (in order), the text going on here
+        parts, vertical = _mm_split(cv)
+        if len(parts) > 1:
+            _mermaid_floats = True
+            # narrow parts side by side (wide ones one above the other), as many as a page holds
+            drawn = [part.lout() for part in parts]
+            pages, cur, used = [], [], 0.0
+            for pb, pw, ph in drawn:
+                size = pw if vertical else ph
+                room = _MM_ROOM_W if vertical else _MM_ROOM_H
+                if cur and used + 0.8 + size > room:
+                    pages.append(cur)
+                    cur, used = [], 0.0
+                used += size + (0.8 if cur else 0)
+                cur.append((pb, pw, ph))
+            pages.append(cur)
+            out = []
+            for page in pages:
+                pw = sum(w for _b, w, _h in page) + 0.8 * (len(page) - 1) if vertical else max(w for _b, w, _h in page)
+                ph = max(h for _b, _w, h in page) if vertical else sum(h for _b, _w, h in page) + 0.8 * (len(page) - 1)
+                pf = min(1.0, _MM_ROOM_W / pw, _MM_ROOM_H / ph)
+                joined = (' |0.8c ' if vertical else ' //0.8c ').join('{ %s }' % b for b, _w, _h in page)
+                pobj = ('{ %.3f } @Scale { %s }' % (pf, joined)) if pf < 0.999 else '{ %s }' % joined
+                out.append('@Figure @Location { PageTop } %s' % pobj)
+            return '\n@LP\n'.join(out) + '\n@LP\n{}'
     obj = ('{ %.3f } @Scale { %s }' % (f, body)) if f < 0.999 else '{ %s }' % body
     if H * f > 6.5:
         # a tall drawing: here if it fits on the page, else at the top of the next page while the text goes on
         # filling this one (a display would move to the next page and leave this one's foot empty)
-        global _mermaid_floats
         _mermaid_floats = True
         # (an empty paragraph after it: a figure that is the very last thing and does not fit on the last page is
         # otherwise dropped by Lout without a word)
         return '@Figure @Location { TryAfterLine } %s\n@LP\n{}' % obj
     return '@CentredDisplay %s' % obj
+
+
+def _mm_split(cv):
+    """a drawing far too big for a page, cut across its length into parts that each fit a page at a readable size:
+    cut between boxes (lines crossing a cut are cut there, a note says where the drawing goes on)"""
+    x0, y0, x1, y1 = cv.bbox()
+    W, H = x1 - x0, y1 - y0
+    vertical = (_MM_ROOM_H / H) <= (_MM_ROOM_W / W)  # cut across the height (else across the width)
+    if vertical:
+        s = min(1.0, _MM_ROOM_W / W)
+        step = (_MM_ROOM_H - 1.0) / s
+        lo, hi = y0, y1
+    else:
+        s = min(1.0, _MM_ROOM_H / H, 1.0)
+        step = (_MM_ROOM_W - 0.5) / s
+        lo, hi = x0, x1
+    ax = 1 if vertical else 0
+    # where the boxes and words are along the cut axis: a cut goes only through a gap between them
+    spans = []
+    for _z, _i, kind, a in cv.items:
+        if kind == 'shape' and a[0] not in ('frame', 'rect') or kind == 'shape' and _z > 0:
+            c, size = (a[2], a[4]) if vertical else (a[1], a[3])
+            spans.append((c - size / 2, c + size / 2))
+        elif kind == 'text':
+            c, size = (a[1], a[9]) if vertical else (a[0], a[8])
+            spans.append((c - size / 2 - 0.05, c + size / 2 + 0.05))
+    spans.sort()
+    gaps = []
+    end = lo
+    for a, b in spans:
+        if a > end + 0.2:
+            gaps.append((end + a) / 2)
+        end = max(end, b)
+    cuts = []
+    start = lo
+    while hi - start > step:
+        ok = [g for g in gaps if start + step * 0.3 < g <= start + step]
+        g = max(ok) if ok else min([g for g in gaps if g > start + 0.5] or [None], key=lambda v: v if v is not None else 1e9)
+        if g is None or g >= hi:
+            break
+        cuts.append(g)
+        start = g
+    if not cuts:
+        return [cv], vertical
+    bands = list(zip([lo - 1] + cuts, cuts + [hi + 1]))
+    parts = [_MMCanvas() for _ in bands]
+
+    def band_of(v):
+        for k, (a, b) in enumerate(bands):
+            if a <= v < b:
+                return k
+        return len(bands) - 1
+
+    def clip(pts, a, b):
+        """the pieces of a polyline inside a <= coordinate < b"""
+        pieces, cur = [], []
+        for p, q in zip(pts, pts[1:]):
+            u, v = p[ax], q[ax]
+            t0, t1 = 0.0, 1.0
+            if u != v:
+                ta, tb = (a - u) / (v - u), (b - u) / (v - u)
+                t0, t1 = max(0.0, min(ta, tb)), min(1.0, max(ta, tb))
+            elif not (a <= u < b):
+                t0, t1 = 1.0, 0.0
+            if t0 >= t1:
+                if cur:
+                    pieces.append(cur)
+                    cur = []
+                continue
+            P0 = (p[0] + (q[0] - p[0]) * t0, p[1] + (q[1] - p[1]) * t0)
+            P1 = (p[0] + (q[0] - p[0]) * t1, p[1] + (q[1] - p[1]) * t1)
+            if not cur:
+                cur = [P0]
+            cur.append(P1)
+            if t1 < 1.0:
+                pieces.append(cur)
+                cur = []
+        if cur:
+            pieces.append(cur)
+        return pieces
+    for z, i, kind, a in cv.items:
+        if kind in ('line', 'curve'):
+            pts = list(a[0])
+            if kind == 'curve':
+                p0, p1, p2, p3 = pts
+                pts = [tuple((1 - t) ** 3 * p0[k] + 3 * (1 - t) ** 2 * t * p1[k] + 3 * (1 - t) * t * t * p2[k]
+                             + t ** 3 * p3[k] for k in (0, 1)) for t in [j / 20 for j in range(21)]]
+            for k, (bl, bh) in enumerate(bands):
+                for piece in clip(pts, bl, bh):
+                    if len(piece) < 2:
+                        continue
+                    head = a[1] if abs(piece[-1][0] - pts[-1][0]) + abs(piece[-1][1] - pts[-1][1]) < 1e-6 else None
+                    tail = a[2] if abs(piece[0][0] - pts[0][0]) + abs(piece[0][1] - pts[0][1]) < 1e-6 else None
+                    parts[k].items.append((z, len(parts[k].items), 'line', (piece, head, tail) + tuple(a[3:])))
+        elif kind == 'shape' and a[0] == 'frame':
+            fx0, fy0, fx1, fy1 = a[1] - a[3] / 2, a[2] - a[4] / 2, a[1] + a[3] / 2, a[2] + a[4] / 2
+            for k, (bl, bh) in enumerate(bands):
+                if vertical:
+                    c0, c1 = max(fy0, bl), min(fy1, bh)
+                    if c1 > c0:
+                        parts[k].items.append((z, i, 'shape', ('frame', a[1], (c0 + c1) / 2, a[3], c1 - c0) + tuple(a[5:])))
+                else:
+                    c0, c1 = max(fx0, bl), min(fx1, bh)
+                    if c1 > c0:
+                        parts[k].items.append((z, i, 'shape', ('frame', (c0 + c1) / 2, a[2], c1 - c0, a[4]) + tuple(a[5:])))
+        else:
+            c = a[1] if kind == 'text' and vertical else a[0] if kind == 'text' else a[2] if vertical else a[1]
+            parts[band_of(c)].items.append((z, i, kind, a))
+    parts = [p for p in parts if p.items]
+    n = len(parts)
+    for k, part in enumerate(parts):                 # where it goes on
+        px0, py0, px1, py1 = part.bbox()
+        if k + 1 < n:
+            part.text((px0 + px1) / 2, py1 + 0.35, ['on to part %d' % (k + 2)], 8, colour='rgb 0.40 0.43 0.50')
+        part.text((px0 + px1) / 2, py0 - 0.35, ['part %d of %d' % (k + 1, n)], 8, colour='rgb 0.40 0.43 0.50')
+    if vertical:                                     # the same height, so that side by side their tops line up
+        tall = max(p.bbox()[3] - p.bbox()[1] for p in parts)
+        for part in parts:
+            px0, py0, px1, py1 = part.bbox()
+            if tall - (py1 - py0) > 0.01:
+                part.text((px0 + px1) / 2, py0 + tall - 0.05, [' '], 2)
+    return parts, vertical
 
 
 _mermaid_floats = False
