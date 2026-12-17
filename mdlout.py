@@ -448,6 +448,29 @@ def _ph_reset() -> None:
     _ph_store.clear()
 
 
+_IMAGE_BASE = ['.']      # the directory a document's relative picture paths are read from (the input's)
+_IMAGE_SAID: set = set()
+
+
+def _image_unusable(url: str) -> str:
+    """Why a picture cannot be drawn ('' when it can): a file that is not there (a document converted from Word
+    without its media folder), or a Windows metafile (EMF/WMF), which neither back end reads. Said once on stderr;
+    the page shows the reason in its place instead of Lout's "EPS file ignored"."""
+    u = url.strip().strip('<>')
+    if re.match(r'(?i)^(?:[a-z][a-z0-9+.-]*:|#)', u):
+        return ''
+    path = urllib.parse.unquote(u.split('#')[0].split('?')[0])
+    why = ''
+    if path.lower().endswith(('.emf', '.wmf')):
+        why = 'picture %s: a Windows metafile, not shown' % os.path.basename(path)
+    elif not os.path.isfile(os.path.join(_IMAGE_BASE[0], path)):
+        why = 'picture %s not found' % path
+    if why and why not in _IMAGE_SAID:
+        _IMAGE_SAID.add(why)
+        print('  ' + why, file=sys.stderr)
+    return why
+
+
 def convert_inline(text: str) -> str:
     """Convert a line of Markdown inline formatting to Lout markup."""
     _ph_reset()
@@ -513,12 +536,15 @@ def _convert_inline_inner(text: str) -> str:
         url = m.group(2)
         label = m.group(3)
         num = _fig_labels.get(label, '?')
+        gone = _image_unusable(url)
         global _needs_svgmacros
         # Record alt text for HTML a11y annotation. The visible caption is
         # already rendered by Lout below; this list feeds the scaffold's
         # hidden <figure role="img" aria-label> sidecar (screen readers).
         _html_image_alts.append((alt or f'Figure {num}', url))
-        if url.lower().endswith('.svg'):
+        if gone:
+            graphic = f'@I {{ ({lout_escape(gone)}) }}'
+        elif url.lower().endswith('.svg'):
             _needs_svgmacros = True
             graphic = f'@SVGFile {{ "{url}" }}'
         else:
@@ -537,6 +563,9 @@ def _convert_inline_inner(text: str) -> str:
     def _image_repl(m: re.Match) -> str:
         alt = m.group(1)
         url = m.group(2)
+        gone = _image_unusable(url)
+        if gone:
+            return _ph_put(_convert_inline_inner(alt) + ' ' if alt else '') + _ph_put(f'@I {{ ({lout_escape(gone)}) }}')
         global _needs_svgmacros
         # Capture alt for HTML a11y; Lout's SVG back end doesn't propagate
         # this so we surface it through a hidden landmark in the scaffold.
@@ -5601,6 +5630,7 @@ def _build_once(args) -> str | None:
         md_text = sys.stdin.read()
         input_stem = 'stdin'
     else:
+        _IMAGE_BASE[0] = str(Path(args.input).resolve().parent)
         with open(args.input, encoding='utf-8') as f:
             md_text = f.read()
         input_stem = Path(args.input).stem
