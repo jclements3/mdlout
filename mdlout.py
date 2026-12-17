@@ -3747,6 +3747,7 @@ def _svgpdf_find_font(base):
 def _svgpdf_afm(path):
     """an AFM file: its header values, widths by glyph name, widths by code"""
     head, by_name, by_code = {}, {}, {}
+    letters = []     # the letters' boxes: the ascent and descent when the AFM gives none (URW's say 0)
     with open(path, encoding='latin-1') as f:
         for line in f:
             if line.startswith('C ') or line.startswith('CH '):
@@ -3759,12 +3760,20 @@ def _svgpdf_afm(path):
                 n = parts.get('N', '').strip()
                 if n:
                     by_name[n] = w
+                    if len(n) == 1 and n.isalpha() and 'B' in parts:
+                        try:
+                            letters.append([float(v) for v in parts['B'].split()[:4]])
+                        except ValueError:
+                            pass
                 if code >= 0:
                     by_code[code] = w
             else:
                 k, _, v = line.strip().partition(' ')
                 if k and k not in head:
                     head[k] = v
+    if letters:
+        head['_ascent'] = max(b[3] for b in letters)
+        head['_descent'] = min(b[1] for b in letters)
     return head, by_name, by_code
 
 
@@ -3863,8 +3872,8 @@ class _SvgPdf:
         bbox = self.nums(head.get('FontBBox', '0 0 1000 1000'))
         flags = (4 if symbolic else 32) | (1 if base.startswith('Courier') else 0) | (2 if base.startswith('Times') else 0) \
             | (64 if ('Italic' in base or 'Oblique' in base) else 0)
-        ascent = self.num(head.get('Ascender')) or bbox[3]
-        descent = self.num(head.get('Descender')) or bbox[1]
+        ascent = self.num(head.get('Ascender')) or head.get('_ascent') or bbox[3]
+        descent = self.num(head.get('Descender')) or head.get('_descent') or bbox[1]
         ff = self.stream('/Length1 %d /Length2 %d /Length3 %d' % (l1, l2, l3), prog)
         desc = self.obj('<< /Type /FontDescriptor /FontName /%s /Flags %d /FontBBox [%s] /ItalicAngle %s /Ascent %s /Descent %s '
                         '/CapHeight %s /StemV %s /FontFile %d 0 R >>'
