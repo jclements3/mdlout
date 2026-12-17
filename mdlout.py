@@ -2933,10 +2933,45 @@ def _fold_long_lines(src: str) -> str:
     return '\n'.join(out)
 
 
+def _lout_nbsp(src: str) -> str:
+    """A no-break space (U+00A0) has no glyph in Lout's fonts (Lout warns, and prints a space): Lout's own
+    unbreakable space '~' where it is a symbol, and a plain space inside a quoted word, a comment or verbatim text
+    (a space there is part of the word already)."""
+    out, verb = [], False
+    for line in src.split('\n'):
+        if '@Begin' in line and 'Verbatim' in line:
+            verb = True
+        if '@End' in line and 'Verbatim' in line:
+            verb = False
+        if verb or '\xa0' not in line:
+            out.append(line.replace('\xa0', ' '))
+            continue
+        buf, q, k = [], False, 0
+        while k < len(line):
+            c = line[k]
+            if c == '"':
+                q = not q
+            elif q and c == '\\':
+                buf.append(c)
+                k += 1
+                c = line[k] if k < len(line) else ''
+            elif not q and c == '#':
+                buf.append(line[k:].replace('\xa0', ' '))
+                break
+            elif c == '\xa0':
+                c = ' ' if q else '~'
+            buf.append(c)
+            k += 1
+        out.append(''.join(buf))
+    return '\n'.join(out)
+
+
 def _lout_bytes(src: str) -> bytes:
     """The Lout source as Lout reads it: Latin-1 bytes, each character outside Latin-1 replaced by the byte of the
     same glyph in Lout's encoding (_LOUT_GLYPH), and one with no glyph there by '?' (said on stderr, once each)."""
     src = _fold_long_lines(src)
+    if '\xa0' in src:
+        src = _lout_nbsp(src)
     out, missing = [], {}
     for ch in src:
         o = ord(ch)
