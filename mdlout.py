@@ -2371,6 +2371,10 @@ def _mermaid_to_lout(src: str) -> str | None:
     # the room: a column of about 15cm (A4, Lout's margins), and a page height less the heading and text around it;
     # the width is kept a little short of it, as the drawing's size is only estimated
     room_w, room_h = 14.0, 21.0
+    if _table_ctx.get('height'):
+        # a shorter page (US Letter: 21.2cm of text, A4's 23cm) gets a shorter drawing: 10% kept for the estimate
+        room_w = min(room_w, 0.9 * _table_ctx['width'] / 28.35)
+        room_h = min(room_h, 0.9 * _table_ctx['height'] / 28.35)
 
     def fit(horiz):
         w, h = measure(horiz, pt)
