@@ -2694,6 +2694,25 @@ def _mm_crossings(segs, pos) -> int:
     return count
 
 
+def _mm_pav(targets: list, weights: list, gaps: list) -> list:
+    """places x minimising sum w (x - t)^2 with x[i+1] - x[i] >= gaps[i] (pool adjacent violators)"""
+    S = [0.0]
+    for g in gaps:
+        S.append(S[-1] + g)
+    blocks = []                                       # [sum w*y, sum w, count]
+    for t, w, s in zip(targets, weights, S):
+        blocks.append([w * (t - s), w, 1])
+        while len(blocks) > 1 and blocks[-2][0] * blocks[-1][1] >= blocks[-1][0] * blocks[-2][1]:
+            b = blocks.pop()
+            blocks[-1][0] += b[0]
+            blocks[-1][1] += b[1]
+            blocks[-1][2] += b[2]
+    out = []
+    for sw, w, c in blocks:
+        out += [sw / w] * c
+    return [y + s for y, s in zip(out, S)]
+
+
 def _mm_layered(sizes: dict, edges: list, groups: dict, node_group: dict, direction: str,
                 grefs=frozenset(), loops: dict | None = None) -> dict:
     """a layered (Sugiyama) layout. sizes: node -> (width, height) cm; edges: dicts with a, b and lsize (the
@@ -3015,6 +3034,7 @@ def _mm_layered(sizes: dict, edges: list, groups: dict, node_group: dict, direct
             return 0.3
         return 0.2
     cons = []
+    seqs = []                                         # each rank: its places in order, and the gaps between
     contiguous = True
     for r in range(R):
         toks, stack, opened = [], [], set()
@@ -3051,6 +3071,8 @@ def _mm_layered(sizes: dict, edges: list, groups: dict, node_group: dict, direct
             va = ('x', t1[1]) if t1[0] == 'n' else ('L' if t1[0] == 'o' else 'R', t1[1])
             vb = ('x', t2[1]) if t2[0] == 'n' else ('L' if t2[0] == 'o' else 'R', t2[1])
             cons.append((va, vb, d))
+        seqs.append(([('x', t[1]) if t[0] == 'n' else ('L' if t[0] == 'o' else 'R', t[1]) for t in toks],
+                     [c[2] for c in cons[len(cons) - max(0, len(toks) - 1):]]))
     if not contiguous and groups:                     # cannot happen; if it did, draw without the frames
         return _mm_layered(sizes, edges, {}, {}, direction, grefs, loops)
     if not horiz:
@@ -3101,28 +3123,36 @@ def _mm_layered(sizes: dict, edges: list, groups: dict, node_group: dict, direct
             inner_L[a[1]].append((b, d))
         if b[0] == 'R' and a != ('L', b[1]):
             inner_R[b[1]].append((a, d))
-    movable = [x for x in items_rank if nbr[x]]
-    iters = 70 if len(var) < 300 else 35
-    for _ in range(iters):
-        for x in movable:
-            sw = sum(w for _y, w in nbr[x])
-            t = sum(X[('x', y)] * w for y, w in nbr[x]) / sw
-            X[('x', x)] += 0.6 * (t - X[('x', x)])
+    # block coordinate descent: each rank in turn placed exactly (weighted isotonic regression with gaps) where
+    # its lines pull it, the others held; a frame's sides held where the group's members put them
+    sweeps = 40 if len(var) < 400 else 16
+    for sw_ in range(sweeps):
+        copies = {}
+        for r in (range(R) if sw_ % 2 == 0 else range(R - 1, -1, -1)):
+            vs, gaps = seqs[r]
+            if not vs:
+                continue
+            tg, wt = [], []
+            for v in vs:
+                if v[0] == 'x' and nbr[v[1]]:
+                    W = sum(w for _y, w in nbr[v[1]])
+                    tg.append(sum(X[('x', y)] * w for y, w in nbr[v[1]]) / W)
+                    wt.append(W)
+                else:
+                    tg.append(X[v])
+                    wt.append(0.5 if v[0] != 'x' else 1e-3)
+            for v, x in zip(vs, _mm_pav(tg, wt, gaps)):
+                if v[0] == 'x':
+                    X[v] = x
+                else:
+                    copies.setdefault(v, []).append(x)
+        for v, xs in copies.items():
+            X[v] = min(xs) if v[0] == 'L' else max(xs)
         for g in groups:
             if inner_L[g]:
-                X[('L', g)] = min(X[b] - d for b, d in inner_L[g])
+                X[('L', g)] = max(X[('L', g)], min(X[b] - d for b, d in inner_L[g]))
             if inner_R[g]:
-                X[('R', g)] = max(X[a] + d for a, d in inner_R[g])
-        for _p in range(6):
-            worst = 0.0
-            for a, b, d in cons:
-                v = X[a] + d - X[b]
-                if v > 1e-6:
-                    X[a] -= v / 2
-                    X[b] += v / 2
-                    worst = max(worst, v)
-            if worst < 1e-3:
-                break
+                X[('R', g)] = min(X[('R', g)], max(X[a] + d for a, d in inner_R[g]))
     push()
     for g in groups:                                  # frames as tight as their contents allow
         if inner_L[g]:
