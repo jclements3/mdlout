@@ -164,10 +164,11 @@ def _reset_xref_state() -> None:
     _html_headings.clear()
     _highlight_langs.clear()
     _html_image_alts.clear()
-    global _cite_format, _html_toc_requested, _has_mermaid
+    global _cite_format, _html_toc_requested, _has_mermaid, _mermaid_floats
     _cite_format = 'numeric'
     _html_toc_requested = False
     _has_mermaid = False
+    _mermaid_floats = False
 
 
 def _cite_render_number(n: int) -> str:
@@ -1956,18 +1957,38 @@ def _heading_inline(content: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Mermaid flowcharts as Lout drawings (the PDF): a browser draws mermaid in the HTML; a PDF has no browser, so a
-# flowchart (graph / flowchart, any direction) is read here and drawn with Lout's @Diag: its boxes in rows by rank,
-# its arrows from box edge to box edge, with their labels, dashes and thickness, and the colours of its style and
-# classDef lines. Other kinds of mermaid diagram (sequence, gantt, ...) return None: the caller says so in the text.
+# Mermaid diagrams as Lout drawings (the PDF): a browser draws mermaid in the HTML; a PDF has no browser, so the
+# diagram is read here, laid out here (every box, line and word placed in centimetres, text measured with the
+# Helvetica metrics Lout uses) and drawn with Lout's @Diag. Flowcharts (any direction, subgraphs drawn as frames),
+# state, sequence, class and ER diagrams, pie charts and gantt charts are drawn; another kind returns None and the
+# caller says in the text that the diagram is on the web page.
 # ---------------------------------------------------------------------------
+import math as _mmath
 
-_MM_SHAPES = (            # opening, closing, Lout shape: longest openings first
-    ('(((', ')))', '@Circle'), ('([', '])', '@CurveBox'), ('[[', ']]', '@Box'), ('[(', ')]', '@CurveBox'),
-    ('((', '))', '@Circle'), ('{{', '}}', '@Diamond'), ('[/', '/]', '@Box'), ('[\\', '\\]', '@Box'),
-    ('[/', '\\]', '@Box'), ('[\\', '/]', '@Box'), ('>', ']', '@Box'),
-    ('[', ']', '@Box'), ('(', ')', '@CurveBox'), ('{', '}', '@Diamond'),
+_MM_SHAPES = (            # opening, closing, shape: longest openings first
+    ('(((', ')))', 'dcircle'), ('([', '])', 'stadium'), ('[[', ']]', 'subroutine'), ('[(', ')]', 'cyl'),
+    ('((', '))', 'circle'), ('{{', '}}', 'hexagon'), ('[/', '/]', 'lean_r'), ('[\\', '\\]', 'lean_l'),
+    ('[/', '\\]', 'trap'), ('[\\', '/]', 'trap_alt'), ('>', ']', 'odd'),
+    ('[', ']', 'rect'), ('(', ')', 'round'), ('{', '}', 'diamond'),
 )
+_MM_AT_SHAPES = {          # mermaid 11's A@{ shape: ... } names
+    'diamond': ('diam', 'diamond', 'decision', 'question'),
+    'hexagon': ('hex', 'hexagon', 'prepare'),
+    'circle': ('circle', 'circ'),
+    'dcircle': ('dbl-circ', 'double-circle'),
+    'dot': ('f-circ', 'filled-circle', 'junction', 'sm-circ', 'small-circle', 'start'),
+    'stopcircle': ('fr-circ', 'framed-circle', 'stop'),
+    'round': ('rounded', 'event'),
+    'stadium': ('stadium', 'pill', 'terminal'),
+    'cyl': ('cyl', 'cylinder', 'db', 'database', 'das', 'h-cyl', 'lin-cyl', 'disk', 'horizontal-cylinder'),
+    'subroutine': ('subproc', 'subprocess', 'subroutine', 'framed-rectangle', 'fr-rect', 'div-rect'),
+    'lean_r': ('lean-r', 'lean-right', 'in-out'),
+    'lean_l': ('lean-l', 'lean-left', 'out-in'),
+    'trap': ('trap-b', 'trapezoid', 'priority', 'trapezoid-bottom'),
+    'trap_alt': ('trap-t', 'inv-trapezoid', 'manual', 'trapezoid-top'),
+    'odd': ('odd',),
+    'text': ('text',),
+}
 # an id: a dash or dot inside it only when a letter or digit follows (so A-->B and n-1-.->x end the id at the arrow)
 _MM_ID = r'\w+(?:[.\-]\w+)*'
 _MM_EDGE = re.compile(
@@ -1980,12 +2001,35 @@ _MM_EDGE = re.compile(
     r'(?:<|[ox](?=-|=))?(?:-{2,}|={2,}|-\.+-|~{3,})[>ox]?(?:\s*\|(?P<l1>[^|]*)\|)?'   # --> --- -.-> ==> <--> ~~~ |text|
     r')\s*')
 
+# Helvetica and Helvetica-Bold advance widths (Adobe AFM, 1/1000 em) for ASCII 32..126: the drawing is laid out with
+# the widths Lout sets its words with, so a box fits its text
+_MM_HELV = tuple(int(x) for x in (
+    '278 278 355 556 556 889 667 222 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 '
+    '584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 '
+    '667 667 611 278 278 278 469 556 222 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 '
+    '278 556 500 722 500 500 500 334 260 334 584').split())
+_MM_HELVB = tuple(int(x) for x in (
+    '278 333 474 556 556 889 722 278 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 333 333 '
+    '584 584 584 611 975 722 722 722 722 667 611 778 722 278 556 722 611 833 722 778 667 778 722 667 611 722 667 944 '
+    '667 667 611 333 278 333 584 556 278 556 611 556 611 556 333 611 611 278 278 556 278 889 611 611 611 611 389 556 '
+    '333 611 556 778 556 556 500 389 280 389 584').split())
+_MM_PT = 0.0352778                 # a point in cm
+_MM_INK = 'rgb 0.20 0.22 0.27'     # lines and arrows
+_MM_NODE_FILL = 'rgb 0.925 0.945 0.980'
+_MM_NODE_LINE = 'rgb 0.30 0.38 0.55'
+_MM_FRAME_FILL = ('rgb 0.965 0.970 0.980', 'rgb 0.925 0.935 0.955', 'rgb 0.965 0.970 0.980')
+_MM_FRAME_LINE = 'rgb 0.62 0.66 0.74'
+_MM_TEXT_PT = 10.0
+_MM_LABEL_PT = 9.0
+_MM_ROOM_W, _MM_ROOM_H = 15.3, 19.5   # cm: the column (A4 or US Letter) and a page less headers, with a margin
+
 
 def _mm_text(t: str) -> str:
     t = t.strip()
     if len(t) >= 2 and t[0] == t[-1] == '"':
         t = t[1:-1]
     t = re.sub(r'#(\w+);', lambda m: {'quot': '"', 'amp': '&', 'lt': '<', 'gt': '>', 'nbsp': ' '}.get(m.group(1), m.group(0)), t)
+    t = re.sub(r'#(\d+);', lambda m: chr(int(m.group(1))) if int(m.group(1)) < 0x110000 else m.group(0), t)
     t = re.sub(r'</?(?:b|strong|i|em|u|span|small|sup|sub)\b[^>]*>', '', t, flags=re.I)
     t = re.sub(r'`', '', t)
     t = re.sub(r'\bfa[bsrlk]?:fa-[\w-]+\s*', '', t)            # a Font Awesome icon: no such font in the PDF
@@ -2043,18 +2087,15 @@ def _mm_node(s: str, nodes: dict, order: list):
             sm = re.search(r'\bshape\s*:\s*([\w-]+)', am.group(1))
             lm = re.search(r'\blabel\s*:\s*("[^"]*"|[^,]*)', am.group(1))
             kind = sm.group(1).lower() if sm else 'rect'
-            shape = ('@Diamond' if kind in ('diam', 'diamond', 'decision', 'question', 'hex', 'hexagon', 'prepare')
-                     else '@Circle' if kind in ('circle', 'circ', 'sm-circ', 'small-circle', 'dbl-circ', 'double-circle')
-                     else '@CurveBox' if kind in ('rounded', 'event', 'stadium', 'pill', 'terminal', 'cyl', 'cylinder',
-                                                  'db', 'database', 'das', 'h-cyl', 'lin-cyl')
-                     else '@Box')
+            shape = next((k for k, names in _MM_AT_SHAPES.items() if kind in names), 'rect')
             label = lm.group(1) if lm else (nodes[nid]['label'] if nid in nodes else nid)
     if nid not in nodes:
-        nodes[nid] = {'label': nid, 'shape': '@Box', 'style': {}}
+        nodes[nid] = {'label': nid, 'shape': 'rect', 'style': {}, 'named': False}
         order.append(nid)
     if label is not None:
         nodes[nid]['label'] = _mm_text(label) or ' '
         nodes[nid]['shape'] = shape
+        nodes[nid]['named'] = True
     rest = re.sub(r'^:::\s*([\w-]+)', lambda mm: (nodes[nid].setdefault('classes', []).append(mm.group(1)) or ''), rest)
     return nid, rest
 
@@ -2072,67 +2113,107 @@ def _mm_colour(v: str | None) -> str | None:
     """a CSS colour as Lout's `rgb r g b`, or None"""
     if not v:
         return None
-    v = v.strip().lower()
+    v = v.strip().lower().replace('!important', '').strip()
     named = {'white': '#ffffff', 'black': '#000000', 'red': '#ff0000', 'green': '#008000', 'blue': '#0000ff',
              'yellow': '#ffff00', 'orange': '#ffa500', 'grey': '#808080', 'gray': '#808080', 'lightgrey': '#d3d3d3',
              'lightgray': '#d3d3d3', 'lightblue': '#add8e6', 'lightgreen': '#90ee90', 'pink': '#ffc0cb',
-             'purple': '#800080', 'navy': '#000080', 'teal': '#008080', 'gold': '#ffd700', 'silver': '#c0c0c0'}
-    v = named.get(v, v)
-    m = re.fullmatch(r'#([0-9a-f]{3}|[0-9a-f]{6})', v)
+             'purple': '#800080', 'navy': '#000080', 'teal': '#008080', 'gold': '#ffd700', 'silver': '#c0c0c0',
+             'darkgreen': '#006400', 'darkblue': '#00008b', 'darkred': '#8b0000', 'lightyellow': '#ffffe0',
+             'lavender': '#e6e6fa', 'beige': '#f5f5dc', 'brown': '#a52a2a', 'cyan': '#00ffff', 'magenta': '#ff00ff',
+             'darkgrey': '#a9a9a9', 'darkgray': '#a9a9a9', 'whitesmoke': '#f5f5f5', 'ivory': '#fffff0',
+             'salmon': '#fa8072', 'tomato': '#ff6347', 'coral': '#ff7f50', 'khaki': '#f0e68c', 'olive': '#808000',
+             'maroon': '#800000', 'aqua': '#00ffff', 'lime': '#00ff00', 'violet': '#ee82ee', 'indigo': '#4b0082',
+             'crimson': '#dc143c', 'skyblue': '#87ceeb', 'steelblue': '#4682b4', 'royalblue': '#4169e1',
+             'transparent': None, 'none': None}
+    if v in named:
+        v = named[v]
+        if v is None:
+            return None
+    m = re.fullmatch(r'#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})', v)
     if m:
         h = m.group(1)
-        if len(h) == 3:
-            h = ''.join(c * 2 for c in h)
+        if len(h) in (3, 4):
+            h = ''.join(c * 2 for c in h[:3])
         r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
     else:
         m = re.fullmatch(r'rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)[^)]*\)', v)
         if not m:
             return None
-        r, g, b = (int(x) / 255 for x in m.groups())
+        r, g, b = (min(255, int(x)) / 255 for x in m.groups())
     return 'rgb %.3f %.3f %.3f' % (r, g, b)
 
 
+def _mm_px(v: str | None, default: float) -> float:
+    """a CSS width such as 2px as cm (a pixel drawn as 0.75 point)"""
+    m = re.match(r'\s*([\d.]+)\s*(px)?', v or '')
+    return float(m.group(1)) * 0.75 * _MM_PT if m else default
+
+
 def _mermaid_parse(src: str):
-    """a flowchart -> (direction, nodes, order, edges), or None when src is not a flowchart"""
+    """a flowchart -> a dict (dir, nodes, order, edges, groups, node_group), or None when src is not a flowchart"""
     text = src.replace('\r', '')
     text = re.sub(r'\A\s*---\n.*?\n---[ \t]*\n', '', text, flags=re.S)   # a YAML front matter (title, config)
+    text = re.sub(r'%%\{.*?\}%%', '', text, flags=re.S)                     # an init directive
     body = []
     for l in text.split('\n'):
         body.extend(_mm_statements(l))
     if not body:
         return None
-    m = re.match(r'(?:graph|flowchart)\b\s*(TB|TD|BT|LR|RL|<|>|\^|v)?\s*$', body[0], re.I)
+    m = re.match(r'(?:graph|flowchart(?:-elk)?)\b\s*(TB|TD|BT|LR|RL|<|>|\^|v)?\s*$', body[0], re.I)
     if not m:
         return None
-    direction = {'<': 'RL', '>': 'LR', '^': 'BT', 'V': 'TD'}.get((m.group(1) or 'TD').upper(), (m.group(1) or 'TD').upper())
+    direction = {'<': 'RL', '>': 'LR', '^': 'BT', 'V': 'TD', 'TB': 'TD'}.get((m.group(1) or 'TD').upper(), (m.group(1) or 'TD').upper())
     nodes: dict = {}
     order: list = []
     edges: list = []
     classes: dict = {}
     class_lines: list = []
-    groups: dict = {}                                 # subgraph id -> the nodes named inside it
+    groups: dict = {}                                 # subgraph id -> title, parent, direction
+    node_group: dict = {}                             # node -> the innermost subgraph it was named in first
+    link_styles: list = []
     open_groups: list = []
     for st in body[1:]:
         low = st.lower()
-        if low.startswith('subgraph'):
-            # a group: its nodes are drawn with the rest; an arrow to or from the group goes to its first or last node
-            gm = re.match(r'subgraph\s+("[^"]*"|' + _MM_ID + r')?', st, re.I)
-            gid = (gm.group(1) or '').strip('"') if gm else ''
-            open_groups.append(gid or '#%d' % len(groups))
-            groups.setdefault(open_groups[-1], [])
+        if re.match(r'subgraph\b', low):
+            rest = st[8:].strip()
+            gm = re.match(r'(' + _MM_ID + r')\s*\[(.*)\]\s*$', rest)
+            if gm:
+                gid, title = gm.group(1), _mm_text(gm.group(2))
+            elif rest.startswith('"'):
+                gid = title = _mm_text(rest)
+            elif rest:
+                gid, title = rest, _mm_text(rest)
+            else:
+                gid, title = '#%d' % len(groups), ''
+            while gid in groups:
+                gid += "'"
+            groups[gid] = {'title': title, 'parent': open_groups[-1] if open_groups else None, 'dir': None}
+            open_groups.append(gid)
             continue
         if low == 'end':
             if open_groups:
                 open_groups.pop()
             continue
-        if low.startswith(('direction ', 'click ', 'linkstyle ', 'acctitle', 'accdescr', 'title ')):
+        if low.startswith('direction '):
+            if open_groups:
+                groups[open_groups[-1]]['dir'] = low.split()[1].upper()
+            continue
+        if low.startswith('linkstyle '):
+            p = st.split(None, 2)
+            if len(p) == 3:
+                link_styles.append((p[1], _mm_style(p[2])))
+            continue
+        if low.startswith(('click ', 'acctitle', 'accdescr', 'title ')):
             continue
         if low.startswith('style '):
             p = st.split(None, 2)
             if len(p) == 3:
                 for nid in p[1].split(','):
+                    if nid in groups:
+                        groups[nid]['style'] = _mm_style(p[2])
+                        continue
                     if nid not in nodes:
-                        nodes[nid] = {'label': nid, 'shape': '@Box', 'style': {}}
+                        nodes[nid] = {'label': nid, 'shape': 'rect', 'style': {}, 'named': False}
                         order.append(nid)
                     nodes[nid]['style'].update(_mm_style(p[2]))
             continue
@@ -2156,9 +2237,8 @@ def _mermaid_parse(src: str):
                 if not r:
                     break
                 group.append(r[0])
-                for g in open_groups:
-                    if r[0] not in groups[g]:
-                        groups[g].append(r[0])
+                if open_groups and r[0] not in node_group and r[0] not in groups:
+                    node_group[r[0]] = open_groups[-1]
                 rest = r[1]
                 mm = re.match(r'\s*&\s*', rest)
                 if not mm:
@@ -2169,7 +2249,7 @@ def _mermaid_parse(src: str):
             if prev:
                 for a in prev[0]:
                     for b in group:
-                        edges.append((a, b) + prev[1])
+                        edges.append(dict(zip(('a', 'b', 'label', 'dashed', 'thick', 'arrow'), (a, b) + prev[1])))
             em = _MM_EDGE.match(rest)
             if not em:
                 break
@@ -2190,271 +2270,96 @@ def _mermaid_parse(src: str):
                 arrow = 'hidden'                      # ~~~: an invisible link, kept for the ranks only
             elif head == 'o':
                 arrow += ':circle'
+            elif head == 'x':
+                arrow += ':cross'
             prev = (group, (_mm_text(label), dashed, thick, arrow))
             rest = rest[em.end():]
     for ids, c in class_lines:
         for nid in ids:
             if nid in nodes:
                 nodes[nid].setdefault('classes', []).append(c)
-    # an arrow to a subgraph goes to its first node, one from it leaves from its last (mermaid draws them to the
-    # group's frame, which is not drawn here); the group's id is then no box of its own
-    for g, members in groups.items():
-        members = [n for n in members if n not in groups]
-        if g in nodes and members and nodes[g]['label'] == g and nodes[g]['shape'] == '@Box':
-            edges = [((members[-1] if a == g else a), (members[0] if b == g else b)) + tuple(rest)
-                     for a, b, *rest in edges]
-            del nodes[g]
-            order.remove(g)
-    for nid in nodes:                                 # classDef colours, then the node's own style lines
-        st = {}
+    for idx, spec in link_styles:                    # linkStyle 0,2 stroke:#f00  /  linkStyle default ...
+        for i in (range(len(edges)) if idx.lower() == 'default' else
+                  [int(x) for x in idx.split(',') if x.strip().isdigit()]):
+            if 0 <= i < len(edges):
+                edges[i].setdefault('style', {}).update(spec)
+    # a subgraph's id used as a node: an arrow to or from the whole group (drawn to its frame). A subgraph with no
+    # node of its own is a box with its title instead
+    members_of = {g: [] for g in groups}
+    for n in order:
+        g = node_group.get(n)
+        while g is not None:
+            members_of[g].append(n)
+            g = groups[g]['parent']
+    grefs = set()
+    for g in groups:
+        if g in nodes and not nodes[g]['named']:
+            if members_of[g]:
+                del nodes[g]
+                order.remove(g)
+                grefs.add(g)
+            else:
+                nodes[g]['label'] = groups[g]['title'] or g
+    for g in [g for g in groups if not members_of[g] and g not in grefs]:
+        if g not in nodes:                             # an empty subgraph: a frame with nothing in it is not drawn
+            pass
+    edges = [e for e in edges if (e['a'] in nodes or e['a'] in grefs) and (e['b'] in nodes or e['b'] in grefs)]
+    for nid in nodes:                                 # classDef colours (default first), then the node's own style
+        st = dict(classes.get('default', {}))
         for c in nodes[nid].get('classes', []):
             st.update(classes.get(c, {}))
         st.update(nodes[nid]['style'])
         nodes[nid]['style'] = st
     if not nodes:
         return None
-    return direction, nodes, order, edges
+    return {'dir': direction, 'nodes': nodes, 'order': order, 'edges': edges, 'groups': groups,
+            'node_group': {n: g for n, g in node_group.items() if n in nodes}, 'grefs': grefs,
+            'members': members_of}
 
 
-def _mermaid_layout(order, edges):
-    """ranks (longest path from the sources, back edges of cycles left out) and the order within each rank"""
-    succ = {n: [] for n in order}
-    for a, b, *_ in edges:
-        if a != b:
-            succ[a].append(b)
-    state, back = {}, set()
+# --- text: measured and set --------------------------------------------------------------------------------
 
-    def dfs(u):
-        state[u] = 1
-        for v in succ[u]:
-            if state.get(v) == 1:
-                back.add((u, v))
-            elif v not in state:
-                dfs(v)
-        state[u] = 2
-    sys.setrecursionlimit(max(1000, 4 * len(order) + 100))
-    for n in order:
-        if n not in state:
-            dfs(n)
-    rank = {n: 0 for n in order}
-    for _ in range(len(order)):
-        changed = False
-        for a, b, *_ in edges:
-            if a != b and (a, b) not in back and rank[b] < rank[a] + 1:
-                rank[b] = rank[a] + 1
-                changed = True
-        if not changed:
-            break
-    rows: dict = {}
-    for n in order:
-        rows.setdefault(rank[n], []).append(n)
-    layers = [rows[k] for k in sorted(rows)]
-    pos = {}
-    for li, layer in enumerate(layers):               # order: the mean place of the nodes above (two passes)
-        for i, n in enumerate(layer):
-            pos[n] = i
-    preds = {n: [] for n in order}
-    for a, b, *_ in edges:
-        if a != b and (a, b) not in back:
-            preds[b].append(a)
-    for _ in range(2):
-        for li in range(1, len(layers)):
-            layers[li].sort(key=lambda n: (sum(pos[p] for p in preds[n]) / len(preds[n])) if preds[n] else pos[n])
-            for i, n in enumerate(layers[li]):
-                pos[n] = i
-    return layers, rank
+def _mm_w(s: str, pt: float, bold: bool = False) -> float:
+    tab = _MM_HELVB if bold else _MM_HELV
+    t = 0
+    for ch in s:
+        o = ord(ch)
+        t += tab[o - 32] if 32 <= o <= 126 else 1000 if o >= 0x2e80 else 600
+    return t * pt * _MM_PT / 1000
 
 
-def _mermaid_to_lout(src: str) -> str | None:
-    """a mermaid flowchart as a Lout @Diag drawing, or None (not a flowchart, or one this cannot read)"""
-    try:
-        parsed = _mermaid_parse(src)
-    except Exception:  # noqa: BLE001 -- a diagram it cannot read is described in the text instead
-        return None
-    if not parsed:
-        return None
-    direction, nodes, order, edges = parsed
-    layers, rank = _mermaid_layout(order, edges)
-    if direction in ('BT', 'RL'):
-        layers = layers[::-1]
-    tags = {n: 'MN%d' % i for i, n in enumerate(order)}
-    horizontal = direction in ('LR', 'RL')
-
-    # each box's text as lines (its own <br> breaks, a long line wrapped near 26 characters) and its estimated size
-    # in em: the drawing's size is estimated from these, as Lout cannot be asked before it sets the page
-    lines = {n: _mm_label_lines(nodes[n]['label']) for n in order}
-
-    def size_em(n):
-        """(width, height) in em of the box with its margins, as box() draws it"""
-        w0 = max(len(_mm_plain(l)) for l in lines[n]) * 0.42 + 0.2
-        h0 = 1.2 * len(lines[n]) - 0.4                # a line's text is about 0.8em high, then 1.2em a line
-        shape = nodes[n]['shape']
-        if shape == '@Circle':
-            d = max(w0, h0) + 0.8
-            return d, d
-        if shape == '@Diamond':
-            mx, my = _mm_diamond_margins(w0, h0)
-            return w0 + 2 * mx, h0 + 2 * my
-        return w0 + 1.6, h0 + 1.6
-
-    labelled = {b for a, b, label, *_ in edges if label}
-
-    def measure(horiz, pt):
-        """the drawing's estimated (width, height) in cm at font size pt, laid out across (horiz) or down"""
-        em = pt * 0.0353
-        gi, gb = (0.5, 1.6) if horiz else (0.8, 1.0)
-        dims = [[size_em(n) for n in layer] for layer in layers]
-        gaps = [(2.2 if horiz else 1.5) if any(n in labelled for n in layer) else gb for layer in layers[1:]]
-        if horiz:
-            w = sum(max(d[0] for d in ds) * em for ds in dims) + sum(gaps)
-            h = max(sum(d[1] for d in ds) * em + gi * (len(ds) - 1) for ds in dims)
-        else:
-            w = max(sum(d[0] for d in ds) * em + gi * (len(ds) - 1) for ds in dims)
-            h = sum(max(d[1] for d in ds) * em for ds in dims) + sum(gaps)
-        return w, h
-
-    many = max(len(l) for l in layers)
-    size = '-1p' if (many <= 4 or horizontal) else '-2p' if many <= 6 else '-3p'
-    pt = {'-1p': 11, '-2p': 10, '-3p': 9}[size]
-    # the room: a column of about 15cm (A4, Lout's margins), and a page height less the heading and text around it;
-    # the width is kept a little short of it, as the drawing's size is only estimated
-    room_w, room_h = 14.0, 21.0
-
-    def fit(horiz):
-        w, h = measure(horiz, pt)
-        return min(1.0, room_w / w, room_h / h), w, h
-    f, est_w, est_h = fit(horizontal)
-    # a graph far too wide one way (a wide tree drawn down, a long chain drawn across) is drawn the other way when
-    # that is much bigger on the page: the boxes stay readable instead of shrunk to specks
-    f2 = fit(not horizontal)
-    if f < 0.75 and f2[0] > 1.4 * f:
-        horizontal = not horizontal
-        f, est_w, est_h = f2
-
-    def box(n):
-        nd = nodes[n]
-        txt = ' //0.1c '.join('@Centre { %s }' % (_mm_inline(l) if l.strip() else '@Null') for l in lines[n])
-        st = nd['style']
-        opts = []
-        fill = _mm_colour(st.get('fill'))
-        if fill:
-            opts.append('paint { %s }' % fill)
-        stroke = _mm_colour(st.get('stroke'))
-        if stroke:
-            opts.append('outlinecolour { %s }' % stroke)
-        sw = re.match(r'([\d.]+)px', st.get('stroke-width', ''))
-        if sw and float(sw.group(1)) >= 2:
-            opts.append('outlinewidth { thick }')
-        if 'stroke-dasharray' in st:
-            opts.append('outlinestyle { dashed }')
-        col = _mm_colour(st.get('color'))
-        inner = ('{ %s } @Colour { %s }' % (col, txt)) if col else '{ %s }' % txt
-        if 'bold' in st.get('font-weight', ''):
-            inner = '@B ' + inner
-        shape = nd['shape']
-        if shape == '@Circle':
-            # Lout's circle is as wide as the box it is drawn round: a square box keeps it inside its row
-            d = '%.2ff' % size_em(n)[0]
-            margin = 'margin { 0.15c } hsize { %s } vsize { %s }' % (d, d)
-        elif shape == '@Diamond':
-            # a diamond holds its text when the text's corners are inside its sides: margins from the text's size
-            w0 = max(len(_mm_plain(l)) for l in lines[n]) * 0.42 + 0.2
-            mx, my = _mm_diamond_margins(w0, 1.2 * len(lines[n]) - 0.4)
-            # (Lout's diamond takes one margin all round: its width is set instead, the text centred in it)
-            margin = 'margin { %.2ff } hsize { %.2ff }' % (my, w0 + 2 * mx)
-        else:
-            margin = 'margin { 0.3c }'
-        return '%s:: %s %s %s %s' % (tags[n], shape, margin, ' '.join(opts), inner)
-
-    gap_in, gap_between = ('0.5c', '1.6c') if horizontal else ('0.8c', '1.0c')
-    gap_label = '2.2c' if horizontal else '1.5c'      # room for an arrow's text between the boxes
-
-    # a drawing wider than the column stops Lout ("object too wide": the rest of the document is lost), and one taller
-    # than a page is never placed: one estimated too big is scaled down (it stays vector, so it can be zoomed). Not
-    # Lout's own fit to the column ({} @Scale): the boxes in @Centre leave it no natural width, so it overshoots
-    if f < 1.0:
-        scale = '{ %.3f } @Scale ' % f
-    else:
-        scale = ''
-    out = ['@CentredDisplay %s{ { Helvetica Base %s } @Font @Diag arrowlength { 0.22c } {' % (scale, size)]
-    if horizontal:
-        cols = []
-        for i, layer in enumerate(layers):
-            gap = gap_label if any(n in labelled for n in layer) else gap_between
-            # @HContract: the column as wide as its widest box (each @Centre would otherwise take all the width left,
-            # and the drawing would run off the page)
-            # ^//: the column's mark at its middle, and | (not ||) lines the columns up on their marks: each column is
-            # centred on the row instead of hanging from the top
-            items = ['@Centre { %s }' % box(n) for n in layer]
-            mid = len(items) // 2
-            if len(items) % 2 == 0:                   # an even column: its mark on a blank word between the middle two
-                items[mid:mid] = ['{ 0.01c @High 0.01c @Wide { "" } }']
-                half = '%.2fc' % (float(gap_in[:-1]) / 2)
-                gaps = [half if k in (mid, mid + 1) else gap_in for k in range(len(items))]
-            else:
-                gaps = [gap_in] * len(items)
-            body = ''.join(('' if k == 0 else (' ^//%s ' if k == mid else ' //%s ') % gaps[k]) + it
-                           for k, it in enumerate(items))
-            cols.append(('\n|%s\n' % gap if i else '') + '@HContract { ' + body + ' }')
-        out.append(''.join(cols))
-    else:
-        rows = []
-        for i, layer in enumerate(layers):
-            gap = gap_label if any(n in labelled for n in layer) else gap_between
-            rows.append(('\n//%s\n' % gap if i else '') + '@Centre { ' + (' ||%s ' % gap_in).join(box(n) for n in layer) + ' }')
-        out.append(''.join(rows))
-    out.append('//')
-    looped = set()
-    for a, b, label, dashed, thick, arrow in edges:
-        if arrow == 'hidden':
-            continue
-        head, _, style = arrow.partition(':')
-        opts = ['arrow { %s }' % head]
-        if style:
-            opts.append('arrowstyle { %s }' % style)
-        if a == b:
-            if a in looped:
-                continue
-            looped.add(a)
-            # a way from a box back to itself: a small loop beside it (to the right when drawn down, above when across)
-            ends = ('%s@NW' % tags[a], '%s@NE' % tags[a]) if horizontal else ('%s@NE' % tags[a], '%s@SE' % tags[a])
-            opts.append('path { ccurve } bias { 0.35c }')
-        else:
-            ends = (tags[a], tags[b])
-            span = rank.get(b, 0) - rank.get(a, 0)
-            if span != 1 or rank.get(b, 0) == rank.get(a, 0):
-                # not to the next rank (a way back, or past other boxes): a curve that bows out to the side instead of
-                # a line through the boxes between; ways back to one side, long ways forward to the other
-                far = abs(span) if span else 1
-                side = 'acurve' if span <= 0 else 'ccurve'
-                if span == -1 and any(e[0] == b and e[1] == a for e in edges):
-                    far = 0.6                                # beside the way forward of a two-way pair
-                opts.append('path { %s } bias { %.1fc }' % (side, min(6.0, 0.6 + 0.9 * (far - 1)) if far >= 1 else 0.6))
-        if dashed:
-            opts.append('pathstyle { dashed }')
-        if thick:
-            opts.append('pathwidth { thick }')
-        if label:
-            text = ' //0.05c '.join('@Centre { %s }' % _mm_inline(l) for l in _mm_label_lines(label, 22) if l.strip())
-            if text:
-                opts.append('ylabel { { Helvetica Base -1.5p } @Font { %s } }' % text)
-        out.append('@Link from { %s } to { %s } %s' % (ends[0], ends[1], ' '.join(opts)))
-    out.append('} }')
-    return '\n'.join(out)
+_MM_EMPH = re.compile(r'\*\*(.+?)\*\*|(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])')
 
 
-def _mm_diamond_margins(w0: float, h0: float) -> tuple:
-    """a diamond's (horizontal, vertical) margins round text w0 by h0 (any unit) so that the text's corners are
-    inside its sides: w0/W + h0/H <= 1 for the diamond's width W and height H"""
-    my = h0 + 0.5
-    room = 1 - h0 / (h0 + 2 * my)                     # the share of the width left to the text at its corners
-    mx = max(0.6, (w0 / room - w0) / 2 + 0.2)
-    return mx, my
+def _mm_line_w(line: str, pt: float, bold: bool = False) -> float:
+    """a label line's width in cm, with its **bold** and *italic* parts"""
+    w, pos = 0.0, 0
+    for m in _MM_EMPH.finditer(line):
+        w += _mm_w(line[pos:m.start()], pt, bold)
+        w += _mm_w(m.group(1), pt, True) if m.group(1) is not None else _mm_w(m.group(2), pt, bold)
+        pos = m.end()
+    w += _mm_w(line[pos:], pt, bold)
+    return w * 1.02 + 0.03
+
+
+def _mm_text_size(lines: list, pt: float, bold: bool = False) -> tuple:
+    w = max([_mm_line_w(l, pt, bold) for l in lines] or [0.0])
+    n = max(1, len(lines))
+    return w, (n + 0.2 * (n - 1)) * pt * _MM_PT
+
+
+def _mm_text_obj(lines: list, pt: float, bold: bool = False, colour: str | None = None, align: str = 'c') -> str:
+    """lines of text as a Lout object: each line a strut high (so lines are evenly spaced whatever their letters)"""
+    gap = {'c': '|0.5rt ', 'r': '|1rt ', 'l': ''}[align]
+    parts = ['%s@VStrut { %s }' % (gap, _mm_inline(l) if l.strip() else '{}') for l in (lines or [''])]
+    obj = '{ Helvetica %s %gp } @Font @OneCol { %s }' % ('Bold' if bold else 'Base', pt, ' //0.2f '.join(parts))
+    if colour:
+        obj = '{ %s } @Colour { %s }' % (colour, obj)
+    return obj
 
 
 def _mm_label_lines(label: str, width: int = 26) -> list:
-    """a label's lines: its own breaks (<br>, \\n), and a long line wrapped at a space near width characters
-    (Lout would otherwise fill the box out to the column, its words spread apart)"""
+    """a label's lines: its own breaks (<br>, \\n), and a long line wrapped at a space near width characters"""
     out = []
     for part in re.split(r'<br\s*/?>|\\n|\n', label, flags=re.I):
         cur = ''
@@ -2474,6 +2379,8 @@ def _mm_label_lines(label: str, width: int = 26) -> list:
             n = len(re.findall(re.escape(mark) if mark == '**' else r'(?<!\*)\*(?!\*)', l))
             on = n % 2 == 1
             out[i] = l + mark if on else l
+    while len(out) > 1 and not out[-1].strip():
+        out.pop()
     return out or ['']
 
 
@@ -2485,12 +2392,1119 @@ def _mm_plain(t: str) -> str:
 def _mm_inline(t: str) -> str:
     """a label line as Lout: escaped, with markdown **bold** and *italic* (mermaid's markdown strings) drawn so"""
     out, pos = [], 0
-    for m in re.finditer(r'\*\*(.+?)\*\*|(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])', t):
+    for m in _MM_EMPH.finditer(t):
         out.append(lout_escape(t[pos:m.start()]))
         out.append('@B { %s }' % lout_escape(m.group(1)) if m.group(1) is not None else '@I { %s }' % lout_escape(m.group(2)))
         pos = m.end()
     out.append(lout_escape(t[pos:]))
     return ''.join(out)
+
+
+# --- shapes ----------------------------------------------------------------------------------------------------
+
+def _mm_shape_size(shape: str, tw: float, th: float) -> tuple:
+    """a node's (width, height) in cm round text tw by th"""
+    if shape in ('circle', 'dcircle'):
+        d = max(_mmath.hypot(tw, th) + 0.3, 0.9)
+        return (d + 0.24, d + 0.24) if shape == 'dcircle' else (d, d)
+    if shape == 'dot':
+        return 0.32, 0.32
+    if shape == 'stopcircle':
+        return 0.46, 0.46
+    if shape == 'diamond':
+        h = 2 * th + 0.6
+        w = tw / (1 - th / h) + 0.5
+        return max(w, h * 1.3), h
+    w, h = tw + 0.64, max(th + 0.44, 0.85)
+    if shape == 'stadium':
+        w += h * 0.45
+    elif shape == 'hexagon':
+        w += h * 0.55
+    elif shape in ('lean_r', 'lean_l', 'trap', 'trap_alt'):
+        w += h * 0.7
+    elif shape == 'odd':
+        w += h * 0.35
+    elif shape == 'subroutine':
+        w += 0.3
+    elif shape == 'cyl':
+        h += 0.36
+    elif shape == 'text':
+        w, h = tw + 0.2, th + 0.2
+    return max(w, 1.3 if shape != 'text' else 0.2), h
+
+
+def _mm_inside(shape: str, w: float, h: float, dx: float, dy: float) -> bool:
+    """is the point (dx, dy) from the centre of a shape w by h inside it (dy downwards)"""
+    hw, hh = w / 2, h / 2
+    if abs(dx) > hw + 1e-9 or abs(dy) > hh + 1e-9:
+        return False
+    u = (hh - dy) / h if h else 0                   # 0 at the bottom, 1 at the top
+    if shape in ('circle', 'dcircle', 'dot', 'stopcircle', 'start', 'end', 'ring'):
+        return dx * dx + dy * dy <= hw * hw
+    if shape in ('diamond', 'choice'):
+        return abs(dx) / hw + abs(dy) / hh <= 1
+    if shape == 'stadium':
+        ax = max(0.0, abs(dx) - (hw - hh))
+        return ax * ax + dy * dy <= hh * hh
+    if shape in ('round', 'state'):
+        r = min(0.16, hh, hw)
+        ax, ay = max(0.0, abs(dx) - (hw - r)), max(0.0, abs(dy) - (hh - r))
+        return ax * ax + ay * ay <= r * r
+    if shape == 'hexagon':
+        return abs(dx) <= hw - h * 0.3 * abs(dy) / hh
+    s = h * 0.35
+    if shape == 'lean_r':
+        return -hw + s * u <= dx <= hw - s + s * u
+    if shape == 'lean_l':
+        return -hw + s - s * u <= dx <= hw - s * u
+    if shape == 'trap':
+        return -hw + s * u <= dx <= hw - s * u
+    if shape == 'trap_alt':
+        return -hw + s - s * u <= dx <= hw - s + s * u
+    if shape == 'cyl':
+        e = 0.14
+        for cy in (-hh + e, hh - e):                 # the round top and bottom
+            if (dy < -hh + e and cy < 0) or (dy > hh - e and cy > 0):
+                return (dx / hw) ** 2 + ((dy - cy) / e) ** 2 <= 1
+        return True
+    return True
+
+
+def _mm_clip(p_out: tuple, c_in: tuple, shape: str, cx: float, cy: float, w: float, h: float) -> tuple:
+    """where the segment from p_out (outside) to c_in (inside the shape centred at cx, cy) crosses its outline"""
+    if _mm_inside(shape, w, h, p_out[0] - cx, p_out[1] - cy):
+        return p_out
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        x = p_out[0] + (c_in[0] - p_out[0]) * mid
+        y = p_out[1] + (c_in[1] - p_out[1]) * mid
+        if _mm_inside(shape, w, h, x - cx, y - cy):
+            hi = mid
+        else:
+            lo = mid
+    return (p_out[0] + (c_in[0] - p_out[0]) * hi, p_out[1] + (c_in[1] - p_out[1]) * hi)
+
+
+class _MMCanvas:
+    """a drawing in cm, y downwards; lout() sets it as one Lout @Diag object of its exact size"""
+
+    def __init__(self):
+        self.items = []
+
+    def shape(self, kind, cx, cy, w, h, fill=None, stroke=None, width=0.026, dash=False, z=2, radius=0.16):
+        self.items.append((z, len(self.items), 'shape', (kind, cx, cy, w, h, fill, stroke, width, dash, radius)))
+
+    def text(self, cx, cy, lines, pt, bold=False, colour=None, bg=None, align='c', z=5):
+        tw, th = _mm_text_size(lines, pt, bold)
+        self.items.append((z, len(self.items), 'text', (cx, cy, lines, pt, bold, colour, bg, align, tw, th)))
+        return tw, th
+
+    def line(self, pts, head=None, tail=None, dash=None, width=0.026, colour=None, z=1, arrow=(0.24, 0.17)):
+        """a polyline; head / tail: None, 'solid', 'open', 'circle' or 'cross' at its last / first point"""
+        pts = [p for i, p in enumerate(pts) if i == 0 or abs(p[0] - pts[i - 1][0]) + abs(p[1] - pts[i - 1][1]) > 1e-4]
+        if len(pts) >= 2:
+            self.items.append((z, len(self.items), 'line', (pts, head, tail, dash, width, colour, arrow)))
+
+    def curve(self, p0, p1, p2, p3, head=None, tail=None, dash=None, width=0.026, colour=None, z=1, arrow=(0.24, 0.17)):
+        self.items.append((z, len(self.items), 'curve', ((p0, p1, p2, p3), head, tail, dash, width, colour, arrow)))
+
+    def bbox(self):
+        xs, ys = [], []
+        for _z, _i, kind, a in self.items:
+            if kind == 'shape':
+                _k, cx, cy, w, h = a[:5]
+                xs += [cx - w / 2, cx + w / 2]
+                ys += [cy - h / 2, cy + h / 2]
+            elif kind == 'text':
+                cx, cy, tw, th, bg = a[0], a[1], a[8], a[9], a[6]
+                m = 0.06 if bg else 0
+                x0 = cx - tw / 2 if a[7] == 'c' else cx if a[7] == 'l' else cx - tw
+                xs += [x0 - m, x0 + tw + m]
+                ys += [cy - th / 2 - m, cy + th / 2 + m]
+            else:
+                for p in a[0]:
+                    xs.append(p[0])
+                    ys.append(p[1])
+        if not xs:
+            return 0, 0, 1, 1
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def lout(self, pad: float = 0.08) -> tuple:
+        """(the Lout @Diag object, its width, its height) in cm"""
+        x0, y0, x1, y1 = self.bbox()
+        W, H = x1 - x0 + 2 * pad, y1 - y0 + 2 * pad
+
+        def P(x, y):
+            return '{%.3fc %.3fc}' % (x - x0 + pad, y1 - y + pad)
+        out = ['@Diag arrowlength { 0.26c } {', '%.3fc @Wide %.3fc @High {}' % (W, H), '//']
+        for _z, _i, kind, a in sorted(self.items, key=lambda t: (t[0], t[1])):
+            if kind == 'shape':
+                out.extend(self._shape_lout(P, *a))
+            elif kind == 'text':
+                cx, cy, lines, pt, bold, colour, bg, align, tw, th = a
+                if align == 'l':
+                    cx += tw / 2
+                elif align == 'r':
+                    cx -= tw / 2
+                opts = 'margin { %s } outlinestyle { noline }' % ('0.06c' if bg else '0c')
+                if bg:
+                    opts += ' paint { %s }' % bg
+                out.append('@Box translate { CTR to %s } %s { %s }' % (P(cx, cy), opts, _mm_text_obj(lines, pt, bold, colour, align)))
+            else:
+                pts, head, tail, dash, width, colour, (alen, awid) = a
+                common = 'pathwidth { %.3fc } pathcolour { %s }' % (width, colour or _MM_INK)
+                if dash == 'dashed':
+                    common += ' pathstyle { dashed } pathdashlength { 0.14c }'
+                elif dash == 'dotted':
+                    common += ' pathstyle { dashed } pathdashlength { 0.05c }'
+                common += ' arrowlength { %.3fc } arrowwidth { %.3fc }' % (alen, awid)
+
+                def arrow_opts(fwd, back):
+                    o = []
+                    if fwd and back:
+                        o.append('arrow { both }')
+                    elif fwd:
+                        o.append('arrow { yes }')
+                    elif back:
+                        o.append('arrow { back }')
+                    else:
+                        o.append('arrow { no }')
+                    sty = {'solid': 'solid', 'open': 'open', 'circle': 'circle', 'cross': 'solid', 'halfopen': 'halfopen'}
+                    if fwd:
+                        o.append('arrowstyle { %s }' % sty.get(fwd, 'solid'))
+                    if back:
+                        o.append('backarrowstyle { %s }' % sty.get(back, 'solid'))
+                    return ' '.join(o)
+                if kind == 'curve':
+                    p0, p1, p2, p3 = pts
+                    out.append('@Link path { bezier } from { %s } to { %s } frompt { %s } topt { %s } %s %s' % (
+                        P(*p0), P(*p3), P(*p1), P(*p2), common, arrow_opts(head, tail)))
+                    continue
+                n = len(pts) - 1
+                for i in range(n):
+                    fwd = head if i == n - 1 else None
+                    back = tail if i == 0 else None
+                    out.append('@Link path { line } from { %s } to { %s } %s %s' % (
+                        P(*pts[i]), P(*pts[i + 1]), common, arrow_opts(fwd, back)))
+        out.append('}')
+        return '\n'.join(out), W, H
+
+    @staticmethod
+    def _shape_lout(P, kind, cx, cy, w, h, fill, stroke, width, dash, radius):
+        opts = 'margin { 0c } outlinewidth { %.3fc } outlinecolour { %s }' % (width, stroke or _MM_NODE_LINE)
+        opts += ' paint { %s }' % fill if fill else ''
+        if dash:
+            opts += ' outlinestyle { dashed } outlinedashlength { 0.12c }'
+        if kind == 'none':
+            return []
+        if kind in ('rect', 'subroutine', 'odd_rect', 'note', 'text_box'):
+            out = ['@Box translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } %s {}' % (P(cx, cy), w, h, opts)]
+            if kind == 'subroutine':
+                for dx in (-w / 2 + 0.13, w / 2 - 0.13):
+                    out.append('@Link path { line } from { %s } to { %s } pathwidth { %.3fc } pathcolour { %s }' % (
+                        P(cx + dx, cy - h / 2), P(cx + dx, cy + h / 2), width, stroke or _MM_NODE_LINE))
+            return out
+        if kind in ('circle', 'dot', 'stopcircle', 'dcircle'):
+            out = ['@Circle translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } %s {}' % (P(cx, cy), w, w, opts)]
+            if kind == 'dcircle':
+                out.append('@Circle translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } margin { 0c } '
+                           'outlinewidth { %.3fc } outlinecolour { %s } {}' % (P(cx, cy), w - 0.24, w - 0.24, width,
+                                                                                stroke or _MM_NODE_LINE))
+            if kind == 'stopcircle':
+                out.append('@Circle translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } margin { 0c } '
+                           'outlinestyle { noline } paint { %s } {}' % (P(cx, cy), w * 0.55, w * 0.55, stroke or _MM_INK))
+            return out
+        if kind == 'diamond':
+            return ['@Diamond translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } %s {}' % (P(cx, cy), w, h, opts)]
+        # an outline of its own: points from the bottom left corner, y upwards; [c] an arc about c
+        s = h * 0.35
+        if kind in ('round', 'state', 'frame'):
+            r = min(radius, h / 2, w / 2)
+            pts = [(r, 0), (w - r, 0), '[%.3fc %.3fc]' % (w - r, r), (w, r), (w, h - r), '[%.3fc %.3fc]' % (w - r, h - r),
+                   (w - r, h), (r, h), '[%.3fc %.3fc]' % (r, h - r), (0, h - r), (0, r), '[%.3fc %.3fc]' % (r, r), (r, 0)]
+        elif kind == 'stadium':
+            r = h / 2
+            pts = [(r, 0), (w - r, 0), '[%.3fc %.3fc]' % (w - r, r), (w - r, h), (r, h), '[%.3fc %.3fc]' % (r, r), (r, 0)]
+        elif kind == 'hexagon':
+            i = h * 0.3
+            pts = [(i, 0), (w - i, 0), (w, h / 2), (w - i, h), (i, h), (0, h / 2), (i, 0)]
+        elif kind == 'lean_r':
+            pts = [(0, 0), (w - s, 0), (w, h), (s, h), (0, 0)]
+        elif kind == 'lean_l':
+            pts = [(s, 0), (w, 0), (w - s, h), (0, h), (s, 0)]
+        elif kind == 'trap':
+            pts = [(0, 0), (w, 0), (w - s, h), (s, h), (0, 0)]
+        elif kind == 'trap_alt':
+            pts = [(s, 0), (w - s, 0), (w, h), (0, h), (s, 0)]
+        elif kind == 'odd':
+            pts = [(0, 0), (w, 0), (w, h), (0, h), (h * 0.3, h / 2), (0, 0)]
+        elif kind == 'cyl':
+            e = 0.14
+            pts = [(w / 2 * (1 - _mmath.cos(_mmath.pi * k / 12)), e * (1 - _mmath.sin(_mmath.pi * k / 12))) for k in range(13)]
+            pts += [(w / 2 * (1 - _mmath.cos(_mmath.pi * k / 12)), h - e + e * _mmath.sin(_mmath.pi * k / 12)) for k in range(12, -1, -1)]
+            pts.append(pts[0])
+        elif kind == 'folded':                       # a note: its top right corner folded
+            f = min(0.25, h / 3)
+            pts = [(0, 0), (w, 0), (w, h - f), (w - f, h), (0, h), (0, 0)]
+        else:
+            pts = [(0, 0), (w, 0), (w, h), (0, h), (0, 0)]
+        outline = ' '.join(p if isinstance(p, str) else '%.3fc %.3fc' % p for p in pts)
+        # (a node with an outline of its own has no CTR tag; its translate point {0 0} is taken at its centre)
+        out = ['@Node translate { {0 0} to %s } hsize { %.3fc } vsize { %.3fc } outline { %s } %s {}' % (P(cx, cy), w, h, outline, opts)]
+        if kind == 'cyl':                             # the front of the top
+            e = 0.14
+            front = [(cx - w / 2 * _mmath.cos(_mmath.pi * k / 12), cy - h / 2 + e + e * _mmath.sin(_mmath.pi * k / 12)) for k in range(13)]
+            for a, b in zip(front, front[1:]):
+                out.append('@Link path { line } from { %s } to { %s } pathwidth { %.3fc } pathcolour { %s }' % (
+                    P(*a), P(*b), width, stroke or _MM_NODE_LINE))
+        if kind == 'folded':
+            f = min(0.25, h / 3)
+            out.append('@Link path { line } from { %s } to { %s } pathwidth { %.3fc } pathcolour { %s }' % (
+                P(cx + w / 2 - f, cy - h / 2), P(cx + w / 2 - f, cy - h / 2 + f), width, stroke or _MM_NODE_LINE))
+            out.append('@Link path { line } from { %s } to { %s } pathwidth { %.3fc } pathcolour { %s }' % (
+                P(cx + w / 2 - f, cy - h / 2 + f), P(cx + w / 2, cy - h / 2 + f), width, stroke or _MM_NODE_LINE))
+        return out
+
+
+# --- layered layout (flowcharts, state, class and ER diagrams) --------------------------------------------------
+
+def _mm_crossings(segs, pos) -> int:
+    """crossings between two layers: segs are (upper, lower) pairs"""
+    seq = [pos[b] for _a, b in sorted(segs, key=lambda s: (pos[s[0]], pos[s[1]]))]
+    count = 0
+
+    def sort(a):
+        nonlocal count
+        if len(a) <= 1:
+            return a
+        m = len(a) // 2
+        left, right = sort(a[:m]), sort(a[m:])
+        out, i, j = [], 0, 0
+        while i < len(left) and j < len(right):
+            if right[j] < left[i]:
+                out.append(right[j])
+                count += len(left) - i
+                j += 1
+            else:
+                out.append(left[i])
+                i += 1
+        return out + left[i:] + right[j:]
+    sort(seq)
+    return count
+
+
+def _mm_layered(sizes: dict, edges: list, groups: dict, node_group: dict, direction: str,
+                grefs=frozenset(), loops: dict | None = None) -> dict:
+    """a layered (Sugiyama) layout. sizes: node -> (width, height) cm; edges: dicts with a, b and lsize (the
+    label's (w, h) or None); groups: id -> {parent, tw, th} (title size); node_group: node -> innermost group;
+    grefs: group ids used as edge ends; loops: node -> room beside it for a loop. Returns centres, edge paths
+    (page points from a to b, ends at the nodes' centres or on a group's frame), label centres and frames."""
+    horiz = direction in ('LR', 'RL')
+    ids = list(sizes)
+    index = {n: i for i, n in enumerate(ids)}
+    osz = {n: sizes[n][1] if horiz else sizes[n][0] for n in ids}
+    rsz = {n: sizes[n][0] if horiz else sizes[n][1] for n in ids}
+    loops = loops or {}
+
+    def gpath(g):
+        p = []
+        while g is not None:
+            p.append(g)
+            g = groups[g]['parent']
+        return p[::-1]
+    mem = {g: [n for n in ids if g in gpath(node_group.get(n))] for g in groups}
+    groups = {g: v for g, v in groups.items() if mem[g]}       # a frame round nothing is not drawn
+
+    def gpath2(g):
+        return [x for x in gpath(g) if x in groups]
+    ingroup = {n: (gpath2(node_group.get(n)) or [None])[-1] for n in ids}
+
+    def lca(g1, g2):
+        p1, p2 = gpath2(g1), gpath2(g2)
+        k = 0
+        while k < len(p1) and k < len(p2) and p1[k] == p2[k]:
+            k += 1
+        return p1[k - 1] if k else None
+
+    # the edges as the layout sees them: a group's end is its first node (arrow in) or last (arrow out)
+    lay = []
+    for ei, e in enumerate(edges):
+        a, b = e['a'], e['b']
+        if a in grefs:
+            a = mem[a][-1] if a in mem and mem[a] else None
+        if b in grefs:
+            b = mem[b][0] if b in mem and mem[b] else None
+        if a is None or b is None or a not in sizes or b not in sizes or a == b:
+            lay.append(None)
+            continue
+        lay.append((a, b))
+    # cycles: the edges back (found depth first, in the order written) are turned round for the ranks
+    succ = {n: [] for n in ids}
+    for ei, ab in enumerate(lay):
+        if ab:
+            succ[ab[0]].append((ab[1], ei))
+    state, back = {}, set()
+    for root in ids:
+        if root in state:
+            continue
+        stack = [(root, iter(succ[root]))]
+        state[root] = 1
+        while stack:
+            u, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                state[u] = 2
+                stack.pop()
+                continue
+            v, ei = nxt
+            if state.get(v) == 1:
+                back.add(ei)
+            elif v not in state:
+                state[v] = 1
+                stack.append((v, iter(succ[v])))
+    dag = []                                          # (upper, lower, edge index)
+    for ei, ab in enumerate(lay):
+        if ab:
+            dag.append((ab[1], ab[0], ei) if ei in back else (ab[0], ab[1], ei))
+    # ranks: longest path from the sources, then each source moved down next to its first successor
+    preds = {n: [] for n in ids}
+    succs = {n: [] for n in ids}
+    for u, v, _ in dag:
+        preds[v].append(u)
+        succs[u].append(v)
+    indeg = {n: len(preds[n]) for n in ids}
+    topo = [n for n in ids if indeg[n] == 0]
+    k = 0
+    while k < len(topo):
+        u = topo[k]
+        k += 1
+        for v in succs[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                topo.append(v)
+    topo += [n for n in ids if n not in set(topo)]
+    rank = {n: 0 for n in ids}
+    for u in topo:
+        for v in succs[u]:
+            rank[v] = max(rank[v], rank[u] + 1)
+    for u in reversed(topo):
+        if not preds[u] and succs[u]:
+            rank[u] = min(rank[v] for v in succs[u]) - 1
+    if ids:
+        base = min(rank.values())
+        for n in ids:
+            rank[n] -= base
+    R = max(rank.values()) + 1 if ids else 1
+    if direction in ('BT', 'RL'):
+        for n in ids:
+            rank[n] = R - 1 - rank[n]
+    # chains: an edge over several ranks passes through a dummy point in each rank between
+    chains = {}
+    items_rank = dict(rank)
+    igroup = dict(ingroup)
+    isize = dict(osz)
+    kind = {n: 'n' for n in ids}
+    for u, v, ei in dag:
+        ru, rv = rank[u], rank[v]
+        step = 1 if rv > ru else -1
+        chain = [u]
+        g = lca(ingroup[u], ingroup[v])
+        for r in range(ru + step, rv, step):
+            d = ('d', ei, r)
+            items_rank[d] = r
+            igroup[d] = g
+            isize[d] = 0.0
+            kind[d] = 'd'
+            chain.append(d)
+        chain.append(v)
+        chains[ei] = chain
+    # a group holds a place in every rank it spans, so that its frame is a rectangle nothing else enters
+    span = {}
+    for g in groups:
+        rs_ = [rank[n] for n in mem[g]]
+        span[g] = (min(rs_), max(rs_))
+    present = set()
+    for it, r in items_rank.items():
+        for g in gpath2(igroup[it]):
+            present.add((g, r))
+    for g, (r0, r1) in span.items():
+        for r in range(r0, r1 + 1):
+            if (g, r) not in present:
+                s = ('s', g, r)
+                items_rank[s] = r
+                igroup[s] = g
+                isize[s] = 0.0
+                kind[s] = 's'
+                for g2 in gpath2(g):
+                    present.add((g2, r))
+    layers = [[] for _ in range(R)]
+    up = {it: [] for it in items_rank}
+    down = {it: [] for it in items_rank}
+    segs = [[] for _ in range(R)]
+    for chain in chains.values():
+        for a, b in zip(chain, chain[1:]):
+            if items_rank[a] > items_rank[b]:
+                a, b = b, a
+            down[a].append(b)
+            up[b].append(a)
+            segs[items_rank[a]].append((a, b))
+    # first order: as written, a dummy after the node it leaves
+    key0 = {}
+    for it in items_rank:
+        if kind[it] == 'n':
+            key0[it] = index[it]
+        elif kind[it] == 'd':
+            key0[it] = index[chains[it[1]][0]] + 0.5
+        else:
+            key0[it] = sum(index[n] for n in mem[it[1]]) / len(mem[it[1]])
+    for it in sorted(items_rank, key=lambda t: key0[t]):
+        layers[items_rank[it]].append(it)
+
+    def tree_sort(layer, key, gkey):
+        kids = {}
+        seen = set()
+        for x in layer:
+            kids.setdefault(igroup[x], []).append(('n', x))
+            p = gpath2(igroup[x])
+            for i in range(len(p) - 1, -1, -1):
+                if p[i] in seen:
+                    break
+                seen.add(p[i])
+                kids.setdefault(p[i - 1] if i else None, []).append(('g', p[i]))
+        out = []
+
+        def flat(p):
+            for t, x in sorted(kids.get(p, []), key=lambda it: key[it[1]] if it[0] == 'n' else gkey[it[1]]):
+                if t == 'n':
+                    out.append(x)
+                else:
+                    flat(x)
+        flat(None)
+        return out
+
+    def positions():
+        return {x: i for layer in layers for i, x in enumerate(layer)}
+
+    def total_cross(pos):
+        return sum(_mm_crossings(segs[r], pos) for r in range(R - 1))
+
+    def group_keys(pos):
+        acc = {g: [0.0, 0] for g in groups}
+        for it in items_rank:
+            nb = up[it] + down[it]
+            val = sum(pos[y] for y in nb) / len(nb) if nb else pos[it]
+            for g in gpath2(igroup[it]):
+                acc[g][0] += val
+                acc[g][1] += 1
+        return {g: (s / c if c else 0) for g, (s, c) in acc.items()}
+
+    gk = {g: sum(key0[n] for n in mem[g]) / len(mem[g]) for g in groups}
+    for r in range(R):
+        layers[r] = tree_sort(layers[r], key0, gk)
+    pos = positions()
+    best = (total_cross(pos), [l[:] for l in layers])
+    n_items = len(items_rank)
+    sweeps = 24 if n_items < 150 else 12 if n_items < 400 else 6
+    for sw in range(sweeps):
+        if best[0] == 0:
+            break
+        gk = group_keys(pos)
+        rng = range(1, R) if sw % 2 == 0 else range(R - 2, -1, -1)
+        for r in rng:
+            nbrs = up if sw % 2 == 0 else down
+            key = {}
+            for x in layers[r]:
+                nb = nbrs[x]
+                if nb:
+                    ps = sorted(pos[y] for y in nb)
+                    m = len(ps)
+                    # the median of the neighbours (their mean when two), as a tie-break the mean
+                    key[x] = (ps[m // 2] if m % 2 else (ps[m // 2 - 1] + ps[m // 2]) / 2) + 0.001 * pos[x]
+                else:
+                    key[x] = pos[x]
+            layers[r] = tree_sort(layers[r], key, gk)
+            for i, x in enumerate(layers[r]):
+                pos[x] = i
+        # transposition: two neighbours in the same group swapped when that crosses fewer lines
+        for _ in range(4):
+            improved = False
+            for r in range(R):
+                L = layers[r]
+                for i in range(len(L) - 1):
+                    a, b = L[i], L[i + 1]
+                    if igroup[a] != igroup[b]:
+                        continue
+
+                    def cross(p, q):
+                        c = 0
+                        for nb in (up, down):
+                            for y in nb[p]:
+                                for z in nb[q]:
+                                    if pos[y] > pos[z]:
+                                        c += 1
+                        return c
+                    if cross(b, a) < cross(a, b):
+                        L[i], L[i + 1] = b, a
+                        pos[a], pos[b] = i + 1, i
+                        improved = True
+            if not improved:
+                break
+        c = total_cross(pos)
+        if c < best[0]:
+            best = (c, [l[:] for l in layers])
+    layers = best[1]
+    pos = positions()
+    # sibling groups in one order in every rank (each rank was sorted alone): their frames cannot then overlap
+    gfinal = {}
+    for g in groups:
+        ps = [pos[it] / max(1, len(layers[items_rank[it]])) for it in items_rank if g in gpath2(igroup[it])]
+        gfinal[g] = sum(ps) / len(ps) if ps else 0
+    for r in range(R):
+        cur = {x: i for i, x in enumerate(layers[r])}
+        kids = {}
+        seen = set()
+        for x in layers[r]:
+            kids.setdefault(igroup[x], []).append(('n', x))
+            p = gpath2(igroup[x])
+            for i in range(len(p) - 1, -1, -1):
+                if p[i] in seen:
+                    break
+                seen.add(p[i])
+                kids.setdefault(p[i - 1] if i else None, []).append(('g', p[i]))
+        out = []
+
+        def first(t):
+            return cur[t[1]] if t[0] == 'n' else min(cur[x] for x in layers[r] if t[1] in gpath2(igroup[x]))
+
+        def flat(p):
+            ch = sorted(kids.get(p, []), key=first)
+            slots = [i for i, t in enumerate(ch) if t[0] == 'g']
+            gs = sorted((t for t in ch if t[0] == 'g'), key=lambda t: gfinal[t[1]])
+            for i, t in zip(slots, gs):
+                ch[i] = t
+            for t, x in ch:
+                if t == 'n':
+                    out.append(x)
+                else:
+                    flat(x)
+        flat(None)
+        layers[r] = out
+    pos = positions()
+
+    # places across the ranks: the lines pull their ends together (long lines hardest, so they run straight),
+    # every rank keeps its order and its gaps, and each group's frame keeps outside things out
+    pad_in, gap_out = 0.3, 0.3
+    if horiz:
+        pad_lo = {g: pad_in + groups[g]['th'] + 0.12 for g in groups}
+    else:
+        pad_lo = {g: pad_in for g in groups}
+    pad_hi = pad_in
+    gap_nn = 0.45 if horiz else 0.6
+
+    def ext_hi(x):
+        return isize[x] / 2 + (loops.get(x, 0) if kind[x] == 'n' else 0)
+
+    def sep(a, b):
+        ka, kb = kind[a], kind[b]
+        if ka == 's' or kb == 's':
+            return 0.05
+        if ka == 'n' and kb == 'n':
+            return gap_nn
+        if ka == 'n' or kb == 'n':
+            return 0.3
+        return 0.2
+    cons = []
+    contiguous = True
+    for r in range(R):
+        toks, stack, opened = [], [], set()
+        for x in layers[r]:
+            path = gpath2(igroup[x])
+            c = 0
+            while c < len(stack) and c < len(path) and stack[c] == path[c]:
+                c += 1
+            while len(stack) > c:
+                toks.append(('c', stack.pop()))
+            for g in path[c:]:
+                if g in opened:
+                    contiguous = False
+                opened.add(g)
+                toks.append(('o', g))
+                stack.append(g)
+            toks.append(('n', x))
+        while stack:
+            toks.append(('c', stack.pop()))
+        for t1, t2 in zip(toks, toks[1:]):
+            d = 0.0
+            if t1[0] == 'n':
+                d += ext_hi(t1[1])
+            elif t1[0] == 'o':
+                d += pad_lo[t1[1]]
+            if t2[0] == 'n':
+                d += isize[t2[1]] / 2
+            elif t2[0] == 'c':
+                d += pad_hi
+            if t1[0] == 'n' and t2[0] == 'n':
+                d += sep(t1[1], t2[1])
+            elif t1[0] in 'nc' and t2[0] == 'o' or t1[0] == 'c' and t2[0] == 'n':
+                d += gap_out
+            va = ('x', t1[1]) if t1[0] == 'n' else ('L' if t1[0] == 'o' else 'R', t1[1])
+            vb = ('x', t2[1]) if t2[0] == 'n' else ('L' if t2[0] == 'o' else 'R', t2[1])
+            cons.append((va, vb, d))
+    if not contiguous and groups:                     # cannot happen; if it did, draw without the frames
+        return _mm_layered(sizes, edges, {}, {}, direction, grefs, loops)
+    if not horiz:
+        for g in groups:
+            cons.append((('L', g), ('R', g), groups[g]['tw'] + 0.5))
+    var = set()
+    for a, b, _ in cons:
+        var.add(a)
+        var.add(b)
+    for x in items_rank:
+        var.add(('x', x))
+    outs = {v: [] for v in var}
+    ins = {v: 0 for v in var}
+    for a, b, d in cons:
+        outs[a].append((b, d))
+        ins[b] += 1
+    order = [v for v in var if ins[v] == 0]
+    k = 0
+    while k < len(order):
+        v = order[k]
+        k += 1
+        for b, _d in outs[v]:
+            ins[b] -= 1
+            if ins[b] == 0:
+                order.append(b)
+    if len(order) < len(var):                         # a cycle (cannot happen): draw without the frames
+        if groups:
+            return _mm_layered(sizes, edges, {}, {}, direction, grefs, loops)
+        order += [v for v in var if v not in set(order)]
+    X = {v: 0.0 for v in var}
+
+    def push():
+        for v in order:
+            for b, d in outs[v]:
+                if X[b] < X[v] + d:
+                    X[b] = X[v] + d
+    push()
+    nbr = {x: [] for x in items_rank}
+    for chain in chains.values():
+        for a, b in zip(chain, chain[1:]):
+            w = 1.0 if kind[a] == 'n' and kind[b] == 'n' else 6.0 if kind[a] != 'n' and kind[b] != 'n' else 2.0
+            nbr[a].append((b, w))
+            nbr[b].append((a, w))
+    inner_L = {g: [] for g in groups}
+    inner_R = {g: [] for g in groups}
+    for a, b, d in cons:
+        if a[0] == 'L' and b != ('R', a[1]):
+            inner_L[a[1]].append((b, d))
+        if b[0] == 'R' and a != ('L', b[1]):
+            inner_R[b[1]].append((a, d))
+    movable = [x for x in items_rank if nbr[x]]
+    iters = 70 if len(var) < 300 else 35
+    for _ in range(iters):
+        for x in movable:
+            sw = sum(w for _y, w in nbr[x])
+            t = sum(X[('x', y)] * w for y, w in nbr[x]) / sw
+            X[('x', x)] += 0.6 * (t - X[('x', x)])
+        for g in groups:
+            if inner_L[g]:
+                X[('L', g)] = min(X[b] - d for b, d in inner_L[g])
+            if inner_R[g]:
+                X[('R', g)] = max(X[a] + d for a, d in inner_R[g])
+        for _p in range(6):
+            worst = 0.0
+            for a, b, d in cons:
+                v = X[a] + d - X[b]
+                if v > 1e-6:
+                    X[a] -= v / 2
+                    X[b] += v / 2
+                    worst = max(worst, v)
+            if worst < 1e-3:
+                break
+    push()
+    for g in groups:                                  # frames as tight as their contents allow
+        if inner_L[g]:
+            X[('L', g)] = max(X[('L', g)], min(X[b] - d for b, d in inner_L[g]))
+        if inner_R[g]:
+            X[('R', g)] = min(X[('R', g)], max(X[a] + d for a, d in inner_R[g]))
+    lo_o = min([X[('x', x)] - isize[x] / 2 for x in items_rank] + [X[('L', g)] for g in groups] or [0])
+    ox = {x: X[('x', x)] - lo_o for x in items_rank}
+    gL = {g: X[('L', g)] - lo_o for g in groups}
+    gR = {g: X[('R', g)] - lo_o for g in groups}
+
+    # places along the ranks: each rank as deep as its deepest box, with room between for the labels of the
+    # lines crossing there and for the frames that start or end there (a title above the first rank)
+    rs = [0.0] * R
+    for n in ids:
+        rs[rank[n]] = max(rs[rank[n]], rsz[n])
+    rtop = {g: span[g][0] for g in groups}
+    rbot = {g: span[g][1] for g in groups}
+    children = {g: [h for h in groups if groups[h]['parent'] == g] for g in groups}
+    extra_bot = {g: 0.0 for g in groups}
+    lab_gap = {}                                       # edge -> the gap its label is in
+    for ei, chain in chains.items():
+        if edges[ei].get('lsize'):
+            k = len(chain) - 1
+            s = (k - 1) // 2
+            lab_gap[ei] = min(items_rank[chain[s]], items_rank[chain[s + 1]])
+    rows = {}                                          # gap -> rows of labels needed (when they would overlap)
+    base_gap = 1.3 if horiz else 1.0
+    for _attempt in range(4):
+        def dtop(g):
+            return pad_in + (0 if horiz else groups[g]['th'] + 0.12) + max(
+                [dtop(h) for h in children[g] if rtop[h] == rtop[g]] or [0.0])
+
+        def dbot(g):
+            return pad_in + extra_bot[g] + max([dbot(h) for h in children[g] if rbot[h] == rbot[g]] or [0.0])
+        top_x = [0.0] * R
+        bot_x = [0.0] * R
+        for g in groups:
+            top_x[rtop[g]] = max(top_x[rtop[g]], dtop(g))
+            bot_x[rbot[g]] = max(bot_x[rbot[g]], dbot(g))
+        room = [0.0] * R
+        for ei, r in lab_gap.items():
+            lw, lh = edges[ei]['lsize']
+            room[r] = max(room[r], (lw + 0.6 if horiz else lh + 0.45) * rows.get(r, 1))
+        band = [max(base_gap, room[r]) + (0.15 if (r + 1 < R and top_x[r + 1]) or bot_x[r] else 0) for r in range(R)]
+        rp = [0.0] * R
+        rp[0] = top_x[0] + rs[0] / 2
+        for r in range(R - 1):
+            rp[r + 1] = rp[r] + rs[r] / 2 + bot_x[r] + band[r] + top_x[r + 1] + rs[r + 1] / 2
+        glo = {g: rp[rtop[g]] - rs[rtop[g]] / 2 - dtop(g) for g in groups}
+        ghi = {g: rp[rbot[g]] + rs[rbot[g]] / 2 + dbot(g) for g in groups}
+        again = False
+        if horiz:                                      # a frame as long as its title
+            for g in groups:
+                need = groups[g]['tw'] + 0.5 - (ghi[g] - glo[g])
+                if need > 1e-3:
+                    extra_bot[g] += need
+                    again = True
+
+        # the drawn paths, in (across, along) coordinates
+        def path(ei):
+            chain = chains[ei]
+            pts = [(ox[chain[0]], rp[items_rank[chain[0]]])]
+            for d in chain[1:-1]:
+                r = items_rank[d]
+                if rs[r] > 0:
+                    a, b = rp[r] - rs[r] / 2, rp[r] + rs[r] / 2
+                    if items_rank[chain[0]] > r:
+                        a, b = b, a
+                    pts += [(ox[d], a), (ox[d], b)]
+                else:
+                    pts.append((ox[d], rp[r]))
+            pts.append((ox[chain[-1]], rp[items_rank[chain[-1]]]))
+            return pts
+        paths = {ei: path(ei) for ei in chains}
+        labels = {}
+        by_gap = {}
+        for ei, r in lab_gap.items():
+            mid = rp[r] + rs[r] / 2 + bot_x[r] + band[r] / 2
+            pts = paths[ei]
+            at = pts[0][0]
+            for p, q in zip(pts, pts[1:]):
+                if min(p[1], q[1]) - 1e-9 <= mid <= max(p[1], q[1]) + 1e-9 and p[1] != q[1]:
+                    at = p[0] + (q[0] - p[0]) * (mid - p[1]) / (q[1] - p[1])
+                    break
+            labels[ei] = [at, mid]
+            by_gap.setdefault(r, []).append(ei)
+        for r, eis in by_gap.items():                  # labels side by side that would overlap: rows
+            eis.sort(key=lambda e: labels[e][0])
+            n_rows = rows.get(r, 1)
+            if n_rows > 1:
+                lw_max = max(edges[e]['lsize'][0 if horiz else 1] for e in eis)
+                for i, e in enumerate(eis):
+                    k = i % n_rows
+                    labels[e][1] += (k - (n_rows - 1) / 2) * (lw_max + (0.45 if horiz else 0.12))
+                    pts = paths[e]                     # back onto its line at its row
+                    for p, q in zip(pts, pts[1:]):
+                        if min(p[1], q[1]) <= labels[e][1] <= max(p[1], q[1]) and p[1] != q[1]:
+                            labels[e][0] = p[0] + (q[0] - p[0]) * (labels[e][1] - p[1]) / (q[1] - p[1])
+                            break
+            else:
+                for e1, e2 in zip(eis, eis[1:]):
+                    w1 = edges[e1]['lsize'][1 if horiz else 0]
+                    w2 = edges[e2]['lsize'][1 if horiz else 0]
+                    if labels[e2][0] - labels[e1][0] < (w1 + w2) / 2 + 0.15:
+                        rows[r] = min(3, len(eis))
+                        again = True
+                        break
+        if not again:
+            break
+
+    def page(p):
+        return (p[1], p[0]) if horiz else (p[0], p[1])
+    centres = {n: page((ox[n], rp[rank[n]])) for n in ids}
+    out_paths = {}
+    for ei, pts in paths.items():
+        pts = [page(p) for p in pts]
+        if ei in back:
+            pts = pts[::-1]
+        out_paths[ei] = pts
+    frames = {}
+    for g in groups:
+        a, b = page((gL[g], glo[g])), page((gR[g], ghi[g]))
+        frames[g] = (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+    # an edge to or from a whole group ends on its frame
+    for ei, e in enumerate(edges):
+        if ei not in out_paths:
+            continue
+        for end in ('b', 'a'):
+            g = e[end]
+            if g in grefs and g in frames:
+                pts = out_paths[ei] if end == 'b' else out_paths[ei][::-1]
+                x0, y0, x1, y1 = frames[g]
+                for i in range(len(pts) - 1):
+                    p, q = pts[i], pts[i + 1]
+                    if x0 <= q[0] <= x1 and y0 <= q[1] <= y1 and not (x0 <= p[0] <= x1 and y0 <= p[1] <= y1):
+                        lo, hi = 0.0, 1.0
+                        for _ in range(40):
+                            m = (lo + hi) / 2
+                            x, y = p[0] + (q[0] - p[0]) * m, p[1] + (q[1] - p[1]) * m
+                            if x0 <= x <= x1 and y0 <= y <= y1:
+                                hi = m
+                            else:
+                                lo = m
+                        pts = pts[:i + 1] + [(p[0] + (q[0] - p[0]) * hi, p[1] + (q[1] - p[1]) * hi)]
+                        break
+                out_paths[ei] = pts if end == 'b' else pts[::-1]
+    return {'centres': centres, 'paths': out_paths, 'labels': {e: page(tuple(v)) for e, v in labels.items()},
+            'frames': frames, 'rank': rank, 'horiz': horiz, 'back': back,
+            'depth': {g: len(gpath2(g)) - 1 for g in groups}}
+
+
+# --- flowcharts --------------------------------------------------------------------------------------------------
+
+def _mm_edge_look(e: dict) -> dict:
+    """an edge's line: dash, width, colour, heads (from its arrow, dashes, thickness and linkStyle)"""
+    st = e.get('style', {})
+    arrow = e.get('arrow', 'yes')
+    kind, _, end = arrow.partition(':')
+    head_style = {'circle': 'circle', 'cross': 'cross'}.get(end, 'solid')
+    look = {'dash': 'dashed' if e.get('dashed') else None,
+            'width': 0.055 if e.get('thick') else 0.026,
+            'colour': _mm_colour(st.get('stroke')),
+            'head': head_style if kind in ('yes', 'both') else None,
+            'tail': head_style if kind == 'both' else None}
+    if 'stroke-width' in st:
+        look['width'] = max(0.015, min(0.12, _mm_px(st['stroke-width'], 0.026)))
+    if 'stroke-dasharray' in st:
+        look['dash'] = 'dashed'
+    return look
+
+
+def _mm_node_look(nd: dict) -> dict:
+    st = nd.get('style', {})
+    return {'fill': _mm_colour(st.get('fill')) or (_MM_INK if nd['shape'] == 'dot' else _MM_NODE_FILL),
+            'stroke': _mm_colour(st.get('stroke')) or _MM_NODE_LINE,
+            'width': max(0.015, min(0.12, _mm_px(st.get('stroke-width'), 0.026))) if 'stroke-width' in st else 0.026,
+            'dash': 'stroke-dasharray' in st,
+            'colour': _mm_colour(st.get('color')),
+            'bold': 'bold' in st.get('font-weight', '') or st.get('font-weight', '').strip() in ('600', '700', '800', '900')}
+
+
+def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, grefs=frozenset(), text_of=None,
+                     draw_node=None):
+    """lay out and draw a graph of boxes: nodes id -> {label, shape, style}; edges dicts a, b, label, arrow, ...;
+    groups id -> {title, parent}. text_of(n) gives a node's lines; draw_node(cv, n, cx, cy, w, h) draws a node
+    of a kind of its own (and sizes come from nodes[n]['size'] then)."""
+    pt = _MM_TEXT_PT
+    lines, sizes, looks = {}, {}, {}
+    for n in order:
+        nd = nodes[n]
+        looks[n] = _mm_node_look(nd)
+        if 'size' in nd:
+            sizes[n] = nd['size']
+            continue
+        lines[n] = text_of(n) if text_of else _mm_label_lines(nd['label'])
+        tw, th = _mm_text_size(lines[n], pt, looks[n]['bold'])
+        if nd['shape'] in ('dot', 'stopcircle', 'start', 'end'):
+            lines[n] = []
+        sizes[n] = _mm_shape_size(nd['shape'], tw, th)
+    gdefs = {}
+    for g, v in groups.items():
+        tl = _mm_label_lines(v.get('title', ''), 40) if v.get('title', '').strip() else []
+        tw, th = _mm_text_size(tl, _MM_LABEL_PT, True) if tl else (0.0, 0.0)
+        gdefs[g] = {'parent': v.get('parent'), 'tw': tw, 'th': th if tl else 0.0, 'lines': tl}
+    horiz = direction in ('LR', 'RL')
+    edefs = []
+    loops = {}
+    loop_labels = {}
+    for e in edges:
+        ll = _mm_label_lines(e['label'], 24) if e.get('label', '').strip() else []
+        lsize = None
+        if ll:
+            tw, th = _mm_text_size(ll, _MM_LABEL_PT)
+            lsize = (tw + 0.12, th + 0.12)
+        if e['a'] == e['b'] and e['a'] in sizes:
+            loops[e['a']] = 0.8 + ((lsize[0] if not horiz else lsize[1]) + 0.1 if lsize else 0)
+            if ll:
+                loop_labels.setdefault(e['a'], []).extend(ll)
+        edefs.append(dict(e, lsize=lsize, llines=ll))
+    lay = _mm_layered(sizes, edefs, gdefs, node_group, direction, grefs, loops)
+    C = lay['centres']
+    # the frames, outer ones first, each title at its top left
+    for g, (x0, y0, x1, y1) in sorted(lay['frames'].items(), key=lambda t: lay['depth'][t[0]]):
+        st = groups[g].get('style', {})
+        fill = _mm_colour(st.get('fill')) or _MM_FRAME_FILL[min(2, lay['depth'][g])]
+        stroke = _mm_colour(st.get('stroke')) or _MM_FRAME_LINE
+        cv.shape('frame', (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0, fill, stroke, 0.022,
+                 'stroke-dasharray' in st, z=0, radius=0.2)
+        if gdefs[g]['lines']:
+            cv.text(x0 + 0.22, y0 + 0.14 + gdefs[g]['th'] / 2, gdefs[g]['lines'], _MM_LABEL_PT, bold=True,
+                    colour=_mm_colour(st.get('color')) or 'rgb 0.22 0.25 0.32', align='l', z=5, bg=fill)
+    # parallel edges between the same two nodes are drawn side by side
+    pairs = {}
+    for ei, e in enumerate(edefs):
+        if ei in lay['paths'] and len(lay['paths'][ei]) == 2 and e.get('arrow') != 'hidden':
+            pairs.setdefault(frozenset((e['a'], e['b'])), []).append(ei)
+    offset = {}
+    for eis in pairs.values():
+        for i, ei in enumerate(eis):
+            offset[ei] = (i - (len(eis) - 1) / 2) * 0.24
+    for ei, e in enumerate(edefs):
+        if e.get('arrow') == 'hidden':
+            continue
+        look = _mm_edge_look(e)
+        if e['a'] == e['b']:
+            continue
+        if ei not in lay['paths']:
+            continue
+        pts = [tuple(p) for p in lay['paths'][ei]]
+        if offset.get(ei):
+            (ax, ay), (bx, by) = pts
+            L = _mmath.hypot(bx - ax, by - ay) or 1
+            o = offset[ei] if e['a'] < e['b'] or True else -offset[ei]
+            if str(e['a']) > str(e['b']):
+                o = -o
+            nx, ny = -(by - ay) / L * o, (bx - ax) / L * o
+            pts = [(ax + nx, ay + ny), (bx + nx, by + ny)]
+        if e['a'] in sizes and e['a'] not in grefs:
+            w, h = sizes[e['a']]
+            pts[0] = _mm_clip(pts[1], pts[0], nodes[e['a']]['shape'], C[e['a']][0], C[e['a']][1], w, h)
+        if e['b'] in sizes and e['b'] not in grefs:
+            w, h = sizes[e['b']]
+            pts[-1] = _mm_clip(pts[-2], pts[-1], nodes[e['b']]['shape'], C[e['b']][0], C[e['b']][1], w, h)
+        cv.line(pts, head=look['head'], tail=look['tail'], dash=look['dash'], width=look['width'],
+                colour=look['colour'])
+        if e['llines'] and ei in lay['labels']:
+            lx, ly = lay['labels'][ei]
+            if offset.get(ei):
+                lx += (pts[0][0] + pts[-1][0]) / 2 - (lay['paths'][ei][0][0] + lay['paths'][ei][-1][0]) / 2
+                ly += (pts[0][1] + pts[-1][1]) / 2 - (lay['paths'][ei][0][1] + lay['paths'][ei][-1][1]) / 2
+            cv.text(lx, ly, e['llines'], _MM_LABEL_PT, bg='white', colour=_mm_colour(e.get('style', {}).get('color')))
+    # loops: a box's way back to itself, beside it
+    done = set()
+    for ei, e in enumerate(edefs):
+        n = e['a']
+        if e['a'] != e['b'] or n not in sizes or n in done or e.get('arrow') == 'hidden':
+            continue
+        done.add(n)
+        look = _mm_edge_look(e)
+        (cx, cy), (w, h) = C[n], sizes[n]
+        sh = nodes[n]['shape']
+        if not horiz:
+            p0 = _mm_clip((cx + w, cy - h * 0.22), (cx, cy - h * 0.22), sh, cx, cy, w, h)
+            p3 = _mm_clip((cx + w, cy + h * 0.22), (cx, cy + h * 0.22), sh, cx, cy, w, h)
+            cv.curve(p0, (cx + w / 2 + 0.8, cy - h / 2 - 0.25), (cx + w / 2 + 0.8, cy + h / 2 + 0.25), p3,
+                     head=look['head'], tail=look['tail'], dash=look['dash'], width=look['width'], colour=look['colour'])
+            if n in loop_labels:
+                tw, _th = _mm_text_size(loop_labels[n], _MM_LABEL_PT)
+                cv.text(cx + w / 2 + 0.66 + tw / 2, cy, loop_labels[n], _MM_LABEL_PT, bg='white')
+        else:
+            p0 = _mm_clip((cx - w * 0.22, cy + h), (cx - w * 0.22, cy), sh, cx, cy, w, h)
+            p3 = _mm_clip((cx + w * 0.22, cy + h), (cx + w * 0.22, cy), sh, cx, cy, w, h)
+            cv.curve(p0, (cx - w / 2 - 0.25, cy + h / 2 + 0.8), (cx + w / 2 + 0.25, cy + h / 2 + 0.8), p3,
+                     head=look['head'], tail=look['tail'], dash=look['dash'], width=look['width'], colour=look['colour'])
+            if n in loop_labels:
+                _tw, th = _mm_text_size(loop_labels[n], _MM_LABEL_PT)
+                cv.text(cx, cy + h / 2 + 0.66 + th / 2, loop_labels[n], _MM_LABEL_PT, bg='white')
+    # the boxes and their text
+    for n in order:
+        (cx, cy), (w, h) = C[n], sizes[n]
+        if draw_node and draw_node(cv, n, cx, cy, w, h):
+            continue
+        nd, lk = nodes[n], looks[n]
+        sh = nd['shape']
+        cv.shape('none' if sh == 'text' else sh, cx, cy, w, h, lk['fill'], lk['stroke'], lk['width'], lk['dash'])
+        if lines.get(n):
+            tx = cx + (h * 0.15 if sh == 'odd' else 0)
+            ty = cy + (0.08 if sh == 'cyl' else 0)
+            cv.text(tx, ty, lines[n], pt, bold=lk['bold'], colour=lk['colour'])
+    return lay
+
+
+def _mm_flowchart(src: str):
+    g = _mermaid_parse(src)
+    if not g:
+        return None
+
+    def draw(direction):
+        cv = _MMCanvas()
+        _mm_draw_layered(cv, g['nodes'], g['order'], g['edges'], g['groups'], g['node_group'], direction, g['grefs'])
+        return cv
+    cv = draw(g['dir'])
+    _b, W, H = cv.lout()
+    f = min(1.0, _MM_ROOM_W / W, _MM_ROOM_H / H)
+    if f < 0.75:
+        # far too wide one way (a wide tree drawn down, a long chain drawn across): the other way when that is
+        # much bigger on the page, so the boxes stay readable
+        other = {'TD': 'LR', 'LR': 'TD', 'BT': 'RL', 'RL': 'BT'}[g['dir']]
+        cv2 = draw(other)
+        _b, W2, H2 = cv2.lout()
+        if min(1.0, _MM_ROOM_W / W2, _MM_ROOM_H / H2) > 1.3 * f:
+            return cv2
+    return cv
+
+
+# --- the diagram as Lout ----------------------------------------------------------------------------------------
+
+def _mm_kind(src: str) -> str:
+    text = re.sub(r'\A\s*---\n.*?\n---[ \t]*\n', '', src.replace('\r', ''), flags=re.S)
+    text = re.sub(r'%%\{.*?\}%%', '', text, flags=re.S)
+    for l in text.split('\n'):
+        l = l.strip()
+        if l and not l.startswith('%%'):
+            return l.split()[0].rstrip(':;')
+    return ''
+
+
+def _mermaid_to_lout(src: str) -> str | None:
+    """a mermaid diagram as a Lout drawing (a centred display, or a figure placed where it fits when it is tall),
+    or None (a kind not drawn here, or a diagram this cannot read)"""
+    kind = _mm_kind(src).lower()
+    makers = {'graph': _mm_flowchart, 'flowchart': _mm_flowchart, 'flowchart-elk': _mm_flowchart}
+    for name in ('sequencediagram', 'statediagram', 'statediagram-v2', 'pie', 'gantt', 'classdiagram',
+                 'erdiagram', 'journey', 'timeline', 'gitgraph', 'xychart-beta', 'mindmap', 'quadrantchart'):
+        fn = globals().get('_mm_' + name.replace('-', '_'))
+        if fn:
+            makers[name] = fn
+    maker = makers.get(kind)
+    if not maker:
+        return None
+    try:
+        cv = maker(src)
+    except Exception:  # noqa: BLE001 -- a diagram it cannot read is named in the text instead
+        if os.environ.get('MDLOUT_DEBUG'):
+            traceback.print_exc()
+        return None
+    if cv is None or not cv.items:
+        return None
+    body, W, H = cv.lout()
+    f = min(1.0, _MM_ROOM_W / W, _MM_ROOM_H / H)
+    obj = ('{ %.3f } @Scale { %s }' % (f, body)) if f < 0.999 else '{ %s }' % body
+    if H * f > 6.5:
+        # a tall drawing: here if it fits on the page, else at the top of the next page while the text goes on
+        # filling this one (a display would move to the next page and leave this one's foot empty)
+        global _mermaid_floats
+        _mermaid_floats = True
+        return '@Figure @Location { TryAfterLine } { @Centre %s }' % obj
+    return '@CentredDisplay %s' % obj
+
+
+_mermaid_floats = False
 
 
 def _block_to_lout(block: Block) -> str:
@@ -3008,11 +4022,16 @@ def _run_lout(lout_bin: str, lout_flags: list[str], lt_file: str, ps_file: str,
             continue
         break
 
-    # Print non-cross-ref warnings
+    # Print non-cross-ref warnings (and not Lout's note that a mermaid drawing placed as a figure goes on to the
+    # next page: that is what the figure is for)
     if result and result.stderr:
-        for line in result.stderr.splitlines():
-            if 'unresolved cross reference' not in line:
-                print(line, file=sys.stderr)
+        shown = [line for line in result.stderr.splitlines()
+                 if 'unresolved cross reference' not in line
+                 and not (_mermaid_floats and 'will try elsewhere' in line)]
+        for i, line in enumerate(shown):
+            if line.startswith('lout file') and (i + 1 == len(shown) or shown[i + 1].startswith('lout file')):
+                continue                              # a file's heading with nothing left under it
+            print(line, file=sys.stderr)
 
     if result and result.returncode != 0:
         print(f'lout exited with code {result.returncode}', file=sys.stderr)
