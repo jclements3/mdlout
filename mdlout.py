@@ -802,7 +802,8 @@ def _converted_math(m: re.Match) -> str:
     """pandoc's gfm math $`x`$: as $x$ when it is maths; as its text when it is words a Word equation was used to set
     (a list of CCIs stacked in an array: "\\begin{array}{r} CCI000011,CCI002121, \\\\ CCI003617 \\end{array}")"""
     x = m.group(1)
-    plain = re.sub(r'\\(?:begin|end)\{array\}(?:\{[^}]*\})?|\\\\|\\[,;: ]', ' ', x)
+    plain = re.sub(r'\\(?:text|mathrm|textrm)\{([^{}]*)\}', r'\1', x).replace('~', ' ')
+    plain = re.sub(r'\\(?:begin|end)\{array\}(?:\{[^}]*\})?|\\\\|\\[,;: ]', ' ', plain)
     if re.fullmatch(r'[A-Za-z0-9,.;:()/\-\s]*[A-Za-z][A-Za-z0-9,.;:()/\-\s]*', plain) and re.search(r'[A-Za-z]{2}', plain):
         return re.sub(r'\s+', ' ', plain).strip()
     if '\n' in x:
