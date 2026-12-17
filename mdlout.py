@@ -1426,6 +1426,61 @@ def _parse_grid_table(table_lines: list[str]) -> Block:
 # YAML frontmatter → Lout setup
 # ---------------------------------------------------------------------------
 
+
+def _front_matter_signers(text: str) -> list[dict]:
+    """the `signers:` list of a YAML front matter (each `- name:` with its indented keys, such as role)"""
+    m = re.match(r'---\n(.*?)\n---', text, re.S)
+    if not m:
+        return []
+    out, cur, inside = [], None, False
+    for line in m.group(1).split('\n'):
+        if re.match(r'signers\s*:', line):
+            inside = True
+            continue
+        if inside and re.match(r'\S', line):
+            break
+        if not inside:
+            continue
+        a = re.match(r'\s*-\s*name\s*:\s*(.+)', line)
+        b = re.match(r'\s+(\w+)\s*:\s*(.+)', line)
+        if a:
+            cur = {'name': a.group(1).strip().strip('"\'')}
+            out.append(cur)
+        elif b and cur is not None:
+            cur[b.group(1).lower()] = b.group(2).strip().strip('"\'')
+    return out
+
+
+def _add_signature_block(raw: str, frontmatter: dict, body: str) -> str:
+    """A document whose front matter names signers but whose text names none of them gets a signature block at its
+    end (name, role, an empty cell to sign and one to date), so the PDF it is signed from shows who signs it.
+    `signature-block: false` leaves the document as written."""
+    if str(frontmatter.get('signature-block', 'true')).strip().lower() in ('false', 'no', 'off', '0'):
+        return body
+    signers = _front_matter_signers(raw)
+    flat = ' '.join(body.split()).lower()
+    missing = [s for s in signers if ' '.join(s['name'].split()).lower() not in flat]
+    if not missing:
+        return body
+    rows = ['| Name | Role | Signature | Date |', '|---|---|---|---|']
+    for s in missing:
+        rows.append('| %s | %s | &nbsp; | &nbsp; |' % (s['name'].replace('|', '/'), s.get('role', '').replace('|', '/')))
+    return body.rstrip('\n') + '\n\n## Signatures\n\n' + '\n'.join(rows) + '\n'
+
+
+def _add_title(frontmatter: dict, body: str) -> str:
+    """A plain document (type doc) prints no front-matter title of its own: when its text does not open with the
+    title, the title goes first as a heading, so the PDF says what the document is. `title-block: false` leaves it."""
+    title = ' '.join(str(frontmatter.get('title') or '').split())
+    if not title or str(frontmatter.get('type', 'doc')).strip().lower() != 'doc':
+        return body
+    if str(frontmatter.get('title-block', 'true')).strip().lower() in ('false', 'no', 'off', '0'):
+        return body
+    norm = lambda t: ' '.join(re.sub(r'[^\w]+', ' ', t.lower()).split())
+    if norm(title) in norm(body[:1500]):
+        return body
+    return '# ' + title + '\n\n' + body.lstrip('\n')
+
 def parse_frontmatter(text: str) -> tuple[dict, str]:
     """Extract YAML frontmatter from markdown text.
 
@@ -8665,7 +8720,10 @@ def _build_once(args) -> str | None:
         input_stem = Path(args.input).stem
 
     # Parse and generate Lout source
+    _raw_md = md_text
     frontmatter, md_text = parse_frontmatter(md_text)
+    md_text = _add_signature_block(_raw_md, frontmatter, md_text)
+    md_text = _add_title(frontmatter, md_text)
     # Citation + figure/table pre-pass — populates the module-level
     # registries that convert_inline reads while emitting Lout markup, and
     # strips [@key]: bibliography lines so they don't show up as stray
