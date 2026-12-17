@@ -2552,8 +2552,10 @@ def _block_to_lout(block: Block) -> str:
             return f'@PP\n{convert_inline(block.content)}'
         case BlockType.HEADING:
             level = min(block.level, 6)
-            # @OneRow: a heading of two lines is never split by a page break
-            return f'{_HEADING_GAP[level]}\n@Display {_HEADING_FONTS[level]} {{ @OneRow {{ {_heading_inline(block.content)} }} }}'
+            # @OneRow: a heading of two lines is never split by a page break; ragged and unhyphenated: hyphenation
+            # left a long heading's first line overfull, its spaces squeezed to nothing ("RequirementsTraceability")
+            return (f'{_HEADING_GAP[level]}\n@Display {_HEADING_FONTS[level]} '
+                    f'{{ @OneRow {{ {{ ragged nohyphen }} @Break {{ {_heading_inline(block.content)} }} }} }}')
         case BlockType.CODE_BLOCK:
             # In HTML mode, route language-tagged code blocks through
             # @SVG so the actual <pre><code class="language-X"> reaches
