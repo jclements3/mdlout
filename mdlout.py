@@ -1634,6 +1634,8 @@ def _generate_preamble(frontmatter: dict, blocks: list[Block]) -> list[str]:
     _diag_include_pat = re.compile(r'@SysInclude\s*\{\s*diag\s*\}')
     needs_diag = False
     for b in blocks:
+        if b.type == BlockType.MERMAID_BLOCK and _output_format != 'html':
+            needs_diag = True            # the PDF draws a mermaid flowchart with @Diag (_mermaid_to_lout)
         if b.type == BlockType.LOUT_RAW:
             if _diag_pat.search(b.content) or _diag_include_pat.search(b.content):
                 needs_diag = True
@@ -1953,6 +1955,332 @@ def _heading_inline(content: str) -> str:
     return f'{convert_inline(m.group(1))} &0.5f {convert_inline(m.group(2))}'
 
 
+# ---------------------------------------------------------------------------
+# Mermaid flowcharts as Lout drawings (the PDF): a browser draws mermaid in the HTML; a PDF has no browser, so a
+# flowchart (graph / flowchart, any direction) is read here and drawn with Lout's @Diag: its boxes in rows by rank,
+# its arrows from box edge to box edge, with their labels, dashes and thickness, and the colours of its style and
+# classDef lines. Other kinds of mermaid diagram (sequence, gantt, ...) return None: the caller says so in the text.
+# ---------------------------------------------------------------------------
+
+_MM_SHAPES = (            # opening, closing, Lout shape: longest openings first
+    ('(((', ')))', '@Circle'), ('([', '])', '@CurveBox'), ('[[', ']]', '@Box'), ('[(', ')]', '@CurveBox'),
+    ('((', '))', '@Circle'), ('{{', '}}', '@Diamond'), ('[/', '/]', '@Box'), ('[\\', '\\]', '@Box'),
+    ('[/', '\\]', '@Box'), ('[\\', '/]', '@Box'), ('>', ']', '@Box'),
+    ('[', ']', '@Box'), ('(', ')', '@CurveBox'), ('{', '}', '@Diamond'),
+)
+_MM_ID = r'[A-Za-z0-9_][\w.\-]*'
+_MM_EDGE = re.compile(
+    r'\s*(?P<op>'
+    r'<?-->?\|(?P<l1>[^|]*)\||'              # -->|text|  ---|text|
+    r'<?==>?\|(?P<l2>[^|]*)\||'
+    r'<?-\.->?\|(?P<l3>[^|]*)\||'
+    r'--\s+(?P<l4>[^-][^>]*?)\s+-->|'           # -- text -->
+    r'==\s+(?P<l5>[^=][^>]*?)\s+==>|'
+    r'-\.\s+(?P<l6>[^.]*?)\s+\.->|'
+    r'<-->|<==>|<-\.->|'
+    r'-{2,}[>ox]|={2,}[>ox]|-\.+-?[>ox]?|-{3,}|={3,}|'
+    r'-->|==>|---'
+    r')\s*')
+
+
+def _mm_text(t: str) -> str:
+    t = t.strip()
+    if len(t) >= 2 and t[0] == t[-1] == '"':
+        t = t[1:-1]
+    t = re.sub(r'#(\w+);', lambda m: {'quot': '"', 'amp': '&', 'lt': '<', 'gt': '>', 'nbsp': ' '}.get(m.group(1), m.group(0)), t)
+    t = re.sub(r'</?(?:b|strong|i|em|u|span|small|sup|sub)\b[^>]*>', '', t, flags=re.I)
+    t = re.sub(r'`', '', t)
+    return t
+
+
+def _mm_node(s: str, nodes: dict, order: list):
+    """one node reference at the start of s: (id, rest) or None. Records its label and shape when given."""
+    m = re.match(r'\s*(' + _MM_ID + r')', s)
+    if not m:
+        return None
+    nid, rest = m.group(1), s[m.end():]
+    label = shape = None
+    for op, cl, sh in _MM_SHAPES:
+        if rest.startswith(op):
+            body = rest[len(op):]
+            if body.startswith('"'):                      # a quoted label may hold the closing characters
+                q = body.find('"', 1)
+                end = body.find(cl, q + 1) if q > 0 else -1
+            else:
+                end = body.find(cl)
+            if end >= 0:
+                label, shape, rest = body[:end], sh, body[end + len(cl):]
+                break
+    if nid not in nodes:
+        nodes[nid] = {'label': nid, 'shape': '@Box', 'style': {}}
+        order.append(nid)
+    if label is not None:
+        nodes[nid]['label'] = _mm_text(label) or ' '
+        nodes[nid]['shape'] = shape
+    rest = re.sub(r'^:::\s*([\w-]+)', lambda mm: (nodes[nid].setdefault('classes', []).append(mm.group(1)) or ''), rest)
+    return nid, rest
+
+
+def _mm_style(spec: str) -> dict:
+    out = {}
+    for part in spec.split(','):
+        if ':' in part:
+            k, v = part.split(':', 1)
+            out[k.strip().lower()] = v.strip().rstrip(';')
+    return out
+
+
+def _mm_colour(v: str | None) -> str | None:
+    """a CSS colour as Lout's `rgb r g b`, or None"""
+    if not v:
+        return None
+    v = v.strip().lower()
+    named = {'white': '#ffffff', 'black': '#000000', 'red': '#ff0000', 'green': '#008000', 'blue': '#0000ff',
+             'yellow': '#ffff00', 'orange': '#ffa500', 'grey': '#808080', 'gray': '#808080', 'lightgrey': '#d3d3d3',
+             'lightgray': '#d3d3d3', 'lightblue': '#add8e6', 'lightgreen': '#90ee90', 'pink': '#ffc0cb',
+             'purple': '#800080', 'navy': '#000080', 'teal': '#008080', 'gold': '#ffd700', 'silver': '#c0c0c0'}
+    v = named.get(v, v)
+    m = re.fullmatch(r'#([0-9a-f]{3}|[0-9a-f]{6})', v)
+    if m:
+        h = m.group(1)
+        if len(h) == 3:
+            h = ''.join(c * 2 for c in h)
+        r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    else:
+        m = re.fullmatch(r'rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)[^)]*\)', v)
+        if not m:
+            return None
+        r, g, b = (int(x) / 255 for x in m.groups())
+    return 'rgb %.3f %.3f %.3f' % (r, g, b)
+
+
+def _mermaid_parse(src: str):
+    """a flowchart -> (direction, nodes, order, edges), or None when src is not a flowchart"""
+    lines = [l for l in src.replace('\r', '').split('\n')]
+    body = []
+    for l in lines:
+        l = re.sub(r'%%.*$', '', l).strip()
+        if l:
+            body.extend(x.strip() for x in l.split(';') if x.strip())
+    if not body:
+        return None
+    m = re.match(r'(?:graph|flowchart)\b\s*(TB|TD|BT|LR|RL)?\s*$', body[0], re.I)
+    if not m:
+        return None
+    direction = (m.group(1) or 'TD').upper()
+    nodes: dict = {}
+    order: list = []
+    edges: list = []
+    classes: dict = {}
+    for st in body[1:]:
+        low = st.lower()
+        if low.startswith(('subgraph', 'direction ', 'click ', 'linkstyle ')) or low == 'end':
+            if low.startswith('subgraph'):
+                pass                                  # a group: its nodes are drawn with the rest
+            continue
+        if low.startswith('style '):
+            p = st.split(None, 2)
+            if len(p) == 3:
+                for nid in p[1].split(','):
+                    if nid not in nodes:
+                        nodes[nid] = {'label': nid, 'shape': '@Box', 'style': {}}
+                        order.append(nid)
+                    nodes[nid]['style'].update(_mm_style(p[2]))
+            continue
+        if low.startswith('classdef '):
+            p = st.split(None, 2)
+            if len(p) == 3:
+                for c in p[1].split(','):
+                    classes[c] = _mm_style(p[2])
+            continue
+        if low.startswith('class '):
+            p = st.split()
+            if len(p) >= 3:
+                for nid in p[1].split(','):
+                    if nid in nodes:
+                        nodes[nid].setdefault('classes', []).append(p[2])
+            continue
+        # a chain: A & B --> C -- text --> D
+        rest, prev = st, None
+        while rest:
+            group = []
+            while True:
+                r = _mm_node(rest, nodes, order)
+                if not r:
+                    break
+                group.append(r[0])
+                rest = r[1]
+                mm = re.match(r'\s*&\s*', rest)
+                if not mm:
+                    break
+                rest = rest[mm.end():]
+            if not group:
+                break
+            if prev:
+                for a in prev[0]:
+                    for b in group:
+                        edges.append((a, b) + prev[1])
+            em = _MM_EDGE.match(rest)
+            if not em:
+                break
+            op = em.group('op')
+            label = next((em.group(k) for k in ('l1', 'l2', 'l3', 'l4', 'l5', 'l6') if em.group(k)), '') or ''
+            base = op.split('|')[0].strip()
+            dashed = '.' in base
+            thick = '=' in base
+            arrow = 'both' if base.startswith('<') else 'yes' if ('>' in base or base[-1:] in ('o', 'x')) else 'no'
+            prev = (group, (_mm_text(label), dashed, thick, arrow))
+            rest = rest[em.end():]
+    for nid in nodes:                                 # classDef colours, then the node's own style lines
+        st = {}
+        for c in nodes[nid].get('classes', []):
+            st.update(classes.get(c, {}))
+        st.update(nodes[nid]['style'])
+        nodes[nid]['style'] = st
+    if not nodes:
+        return None
+    return direction, nodes, order, edges
+
+
+def _mermaid_layout(order, edges):
+    """ranks (longest path from the sources, back edges of cycles left out) and the order within each rank"""
+    succ = {n: [] for n in order}
+    for a, b, *_ in edges:
+        if a != b:
+            succ[a].append(b)
+    state, back = {}, set()
+
+    def dfs(u):
+        state[u] = 1
+        for v in succ[u]:
+            if state.get(v) == 1:
+                back.add((u, v))
+            elif v not in state:
+                dfs(v)
+        state[u] = 2
+    sys.setrecursionlimit(max(1000, 4 * len(order) + 100))
+    for n in order:
+        if n not in state:
+            dfs(n)
+    rank = {n: 0 for n in order}
+    for _ in range(len(order)):
+        changed = False
+        for a, b, *_ in edges:
+            if a != b and (a, b) not in back and rank[b] < rank[a] + 1:
+                rank[b] = rank[a] + 1
+                changed = True
+        if not changed:
+            break
+    rows: dict = {}
+    for n in order:
+        rows.setdefault(rank[n], []).append(n)
+    layers = [rows[k] for k in sorted(rows)]
+    pos = {}
+    for li, layer in enumerate(layers):               # order: the mean place of the nodes above (two passes)
+        for i, n in enumerate(layer):
+            pos[n] = i
+    preds = {n: [] for n in order}
+    for a, b, *_ in edges:
+        if a != b and (a, b) not in back:
+            preds[b].append(a)
+    for _ in range(2):
+        for li in range(1, len(layers)):
+            layers[li].sort(key=lambda n: (sum(pos[p] for p in preds[n]) / len(preds[n])) if preds[n] else pos[n])
+            for i, n in enumerate(layers[li]):
+                pos[n] = i
+    return layers, rank
+
+
+def _mermaid_to_lout(src: str) -> str | None:
+    """a mermaid flowchart as a Lout @Diag drawing, or None (not a flowchart, or one this cannot read)"""
+    try:
+        parsed = _mermaid_parse(src)
+    except Exception:  # noqa: BLE001 -- a diagram it cannot read is described in the text instead
+        return None
+    if not parsed:
+        return None
+    direction, nodes, order, edges = parsed
+    layers, rank = _mermaid_layout(order, edges)
+    if direction in ('BT', 'RL'):
+        layers = layers[::-1]
+    tags = {n: 'MN%d' % i for i, n in enumerate(order)}
+    horizontal = direction in ('LR', 'RL')
+    many = max(len(l) for l in layers)
+    # the size: Lout shrinks a drawing wider than the column to fit (and it stays sharp when zoomed)
+    size = '-1p' if (many <= 4 or horizontal) else '-2p' if many <= 6 else '-3p'
+
+    def box(n):
+        nd = nodes[n]
+        lines = [x for x in re.split(r'<br\s*/?>|\\n', nd['label'], flags=re.I)]
+        txt = ' //0.1c '.join('@Centre { %s }' % (lout_escape(l.strip()) if l.strip() else '@Null') for l in lines)
+        st = nd['style']
+        opts = []
+        fill = _mm_colour(st.get('fill'))
+        if fill:
+            opts.append('paint { %s }' % fill)
+        stroke = _mm_colour(st.get('stroke'))
+        if stroke:
+            opts.append('outlinecolour { %s }' % stroke)
+        sw = re.match(r'([\d.]+)px', st.get('stroke-width', ''))
+        if sw and float(sw.group(1)) >= 2:
+            opts.append('outlinewidth { thick }')
+        if 'stroke-dasharray' in st:
+            opts.append('outlinestyle { dashed }')
+        col = _mm_colour(st.get('color'))
+        inner = ('{ %s } @Colour { %s }' % (col, txt)) if col else '{ %s }' % txt
+        if 'bold' in st.get('font-weight', ''):
+            inner = '@B ' + inner
+        shape = nd['shape']
+        margin = 'margin { 0.3c }' if shape in ('@Box', '@CurveBox') else 'margin { 0.6c }' if shape == '@Diamond' else 'margin { 0.15c }'
+        return '%s:: %s %s %s %s' % (tags[n], shape, margin, ' '.join(opts), inner)
+
+    gap_in, gap_between = ('0.5c', '1.6c') if horizontal else ('0.8c', '1.0c')
+    # a drawing taller than a page is never placed by Lout (and the text after it is lost): one estimated taller
+    # than the page is scaled down to fit; it stays vector, so it can still be zoomed in to read
+    def lines_of(n):
+        return len(re.split(r'<br\s*/?>|\\n', nodes[n]['label'], flags=re.I))
+    if horizontal:
+        est = max(sum(0.75 + 0.42 * lines_of(n) for n in layer) + 0.5 * (len(layer) - 1) for layer in layers)
+    else:
+        est = sum(0.65 + 0.40 * max(lines_of(n) for n in layer) for layer in layers) + 1.0 * (len(layers) - 1)
+    room = 21.0
+    scale = '{ %.3f } @Scale ' % (room / est) if est > room else ''
+    out = ['@CentredDisplay %s{ Helvetica Base %s } @Font @Diag arrowlength { 0.22c } {' % (scale, size)]
+    if horizontal:
+        cols = []
+        for layer in layers:
+            cols.append('{ ' + (' //%s ' % gap_in).join('@Centre { %s }' % box(n) for n in layer) + ' }')
+        out.append(('\n||%s\n' % gap_between).join(cols))
+    else:
+        rows = []
+        for layer in layers:
+            rows.append('@Centre { ' + (' ||%s ' % gap_in).join(box(n) for n in layer) + ' }')
+        out.append(('\n//%s\n' % gap_between).join(rows))
+    out.append('//')
+    for a, b, label, dashed, thick, arrow in edges:
+        if a == b:
+            continue
+        opts = ['arrow { %s }' % arrow]
+        span = rank.get(b, 0) - rank.get(a, 0)
+        if span != 1 or rank.get(b, 0) == rank.get(a, 0):
+            # not to the next rank (a way back, or past other boxes): a curve that bows out to the side instead of
+            # a line through the boxes between; ways back to one side, long ways forward to the other
+            far = abs(span) if span else 1
+            side = 'acurve' if span <= 0 else 'ccurve'
+            if span == -1 and any(e[0] == b and e[1] == a for e in edges):
+                far = 0.6                                # beside the way forward of a two-way pair
+            opts.append('path { %s } bias { %.1fc }' % (side, min(6.0, 0.6 + 0.9 * (far - 1)) if far >= 1 else 0.6))
+        if dashed:
+            opts.append('pathstyle { dashed }')
+        if thick:
+            opts.append('pathwidth { thick }')
+        if label:
+            opts.append('ylabel { { Helvetica Base -1.5p } @Font { %s } }' % lout_escape(label))
+        out.append('@Link from { %s } to { %s } %s' % (tags[a], tags[b], ' '.join(opts)))
+    out.append('}')
+    return '\n'.join(out)
+
+
 def _block_to_lout(block: Block) -> str:
     global _needs_svgmacros, _has_mermaid
     match block.type:
@@ -2053,6 +2381,14 @@ def _block_to_lout(block: Block) -> str:
                 f'"{_lout_string_encode(_html_escape(block.content))}" }}'
             )
         case BlockType.MERMAID_BLOCK:
+            if _output_format != 'html':
+                # the PDF: a flowchart drawn by Lout (no browser draws mermaid here); another kind is described
+                drawn = _mermaid_to_lout(block.content)
+                if drawn:
+                    return '@LP\n' + drawn
+                kind = (block.content.strip().split() or ['diagram'])[0]
+                return ('@LP\n@CentredDisplay @Box margin { 0.3c } { @I { A %s diagram: shown on the web page of '
+                        'this document; it cannot be drawn in the PDF yet. } }' % lout_escape(kind))
             _needs_svgmacros = True
             _has_mermaid = True
             return (
