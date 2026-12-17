@@ -2766,7 +2766,7 @@ def _mm_pav(targets: list, weights: list, gaps: list) -> list:
 
 
 def _mm_layered(sizes: dict, edges: list, groups: dict, node_group: dict, direction: str,
-                grefs=frozenset(), loops: dict | None = None) -> dict:
+                grefs=frozenset(), loops: dict | None = None, gap: float = 1.0) -> dict:
     """a layered (Sugiyama) layout. sizes: node -> (width, height) cm; edges: dicts with a, b and lsize (the
     label's (w, h) or None); groups: id -> {parent, tw, th} (title size); node_group: node -> innermost group;
     grefs: group ids used as edge ends; loops: node -> room beside it for a loop. Returns centres, edge paths
@@ -3071,7 +3071,7 @@ def _mm_layered(sizes: dict, edges: list, groups: dict, node_group: dict, direct
     else:
         pad_lo = {g: pad_in for g in groups}
     pad_hi = pad_in
-    gap_nn = 0.45 if horiz else 0.6
+    gap_nn = (0.45 if horiz else 0.6) * max(0.7, gap)
 
     def ext_hi(x):
         return isize[x] / 2 + (loops.get(x, 0) if kind[x] == 'n' else 0)
@@ -3232,7 +3232,7 @@ def _mm_layered(sizes: dict, edges: list, groups: dict, node_group: dict, direct
             s = (k - 1) // 2
             lab_gap[ei] = min(items_rank[chain[s]], items_rank[chain[s + 1]])
     rows = {}                                          # gap -> rows of labels needed (when they would overlap)
-    base_gap = 1.3 if horiz else 1.0
+    base_gap = (1.3 if horiz else 1.0) * gap
     for _attempt in range(4):
         def dtop(g):
             return pad_in + (0 if horiz else groups[g]['th'] + 0.12) + max(
@@ -3388,7 +3388,7 @@ def _mm_node_look(nd: dict) -> dict:
 
 
 def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, grefs=frozenset(), text_of=None,
-                     draw_node=None, side_room=None):
+                     draw_node=None, side_room=None, gap=1.0):
     """lay out and draw a graph of boxes: nodes id -> {label, shape, style}; edges dicts a, b, label, arrow, ...;
     groups id -> {title, parent}. text_of(n) gives a node's lines; draw_node(cv, n, cx, cy, w, h) draws a node
     of a kind of its own (and sizes come from nodes[n]['size'] then)."""
@@ -3431,7 +3431,7 @@ def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, gre
     self_room = dict(loops)
     for n, room in (side_room or {}).items():
         loops[n] = loops.get(n, 0) + room
-    lay = _mm_layered(sizes, edefs, gdefs, node_group, direction, grefs, loops)
+    lay = _mm_layered(sizes, edefs, gdefs, node_group, direction, grefs, loops, gap)
     lay['self_room'] = self_room
     C = lay['centres']
     # the frames, outer ones first, each title at its top left
@@ -3530,13 +3530,20 @@ def _mm_flowchart(src: str):
     if not g:
         return None
 
-    def draw(direction):
+    def draw(direction, gap=1.0):
         cv = _MMCanvas()
-        _mm_draw_layered(cv, g['nodes'], g['order'], g['edges'], g['groups'], g['node_group'], direction, g['grefs'])
+        _mm_draw_layered(cv, g['nodes'], g['order'], g['edges'], g['groups'], g['node_group'], direction, g['grefs'],
+                         gap=gap)
         return cv
     cv = draw(g['dir'])
     _b, W, H = cv.lout()
     f = min(1.0, _MM_ROOM_W / W, _MM_ROOM_H / H)
+    if f < 0.95:                                      # scaled down: closer ranks first, so the words stay bigger
+        cv_c = draw(g['dir'], 0.6)
+        _b, Wc, Hc = cv_c.lout()
+        fc = min(1.0, _MM_ROOM_W / Wc, _MM_ROOM_H / Hc)
+        if fc > f * 1.04:
+            cv, W, H, f = cv_c, Wc, Hc, fc
     if f < 0.75:
         # far too wide one way (a wide tree drawn down, a long chain drawn across): the other way when that is
         # much bigger on the page, so the boxes stay readable
