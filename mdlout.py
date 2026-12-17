@@ -2579,6 +2579,9 @@ class _MMCanvas:
         def P(x, y):
             return '{%.3fc %.3fc}' % (x - x0 + pad, y1 - y + pad)
         out = ['@Diag arrowlength { 0.26c } {', '%.3fc @Wide %.3fc @High {}' % (W, H), '//']
+        # the words are laid over the drawing, each at its place (inside @Diag a translated object is set twice,
+        # once clipped away: its words would be in the PDF twice, the hidden copy found by search and copy)
+        words = []
         for _z, _i, kind, a in sorted(self.items, key=lambda t: (t[0], t[1])):
             if kind == 'shape':
                 out.extend(self._shape_lout(P, *a))
@@ -2590,13 +2593,20 @@ class _MMCanvas:
                     cx += tw / 2
                 elif align == 'r':
                     cx -= tw / 2
-                opts = 'margin { %s } outlinestyle { noline }' % ('0.06c' if bg else '0c')
-                if bg:
-                    opts += ' paint { %s }' % bg
-                obj = _mm_text_obj(lines, pt, bold, colour, align)
+                obj = '@HContract @VContract { %s }' % _mm_text_obj(lines, pt, bold, colour, align)
+                bw, bh = tw, th
                 if angle:
                     obj = '%gd @Rotate { %s }' % (angle, obj)
-                out.append('@Box translate { CTR to %s } %s { %s }' % (P(cx, cy), opts, obj))
+                    t = _mmath.radians(angle)
+                    bw, bh = (abs(tw * _mmath.cos(t)) + abs(th * _mmath.sin(t)),
+                              abs(tw * _mmath.sin(t)) + abs(th * _mmath.cos(t)))
+                if bg:
+                    out.append('@Box translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } margin { 0c } '
+                               'outlinestyle { noline } paint { %s } {}' % (P(cx, cy), bw + 0.12, bh + 0.12, bg))
+                X, Y = cx - x0 + pad, cy - y0 + pad
+                hx, hy = max(min(X, W - X), bw / 2 + 0.02), max(min(Y, H - Y), bh / 2 + 0.02)
+                obj = '{ //%.3fc { %.3fc @High { /0.5rt %s } } }' % (max(0.0, Y - hy), 2 * hy, obj)
+                words.append('{ |%.3fc { %.3fc @Wide { |0.5rt %s } } }' % (max(0.0, X - hx), 2 * hx, obj))
             else:
                 pts, head, tail, dash, width, colour, (alen, awid) = a
                 common = 'pathwidth { %.3fc } pathcolour { %s }' % (width, colour or _MM_INK)
@@ -2634,6 +2644,10 @@ class _MMCanvas:
                     out.append('@Link path { line } from { %s } to { %s } %s %s' % (
                         P(*pts[i]), P(*pts[i + 1]), common, arrow_opts(fwd, back)))
         out.append('}')
+        if words:
+            # (an object overstruck takes the size of the last one: the drawing's own size comes last)
+            return '@OneRow { { %s }\n//0io %s\n//0io { %.3fc @Wide %.3fc @High {} } }' % (
+                '\n'.join(out), '\n//0io '.join(words), W, H), W, H
         return '\n'.join(out), W, H
 
     @staticmethod
@@ -3452,7 +3466,7 @@ def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, gre
     offset = {}
     for eis in pairs.values():
         for i, ei in enumerate(eis):
-            offset[ei] = (i - (len(eis) - 1) / 2) * 0.24
+            offset[ei] = (i - (len(eis) - 1) / 2) * 0.44
     for ei, e in enumerate(edefs):
         if e.get('arrow') == 'hidden':
             continue
@@ -3483,6 +3497,11 @@ def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, gre
             if offset.get(ei):
                 lx += (pts[0][0] + pts[-1][0]) / 2 - (lay['paths'][ei][0][0] + lay['paths'][ei][-1][0]) / 2
                 ly += (pts[0][1] + pts[-1][1]) / 2 - (lay['paths'][ei][0][1] + lay['paths'][ei][-1][1]) / 2
+                # beside its own line, away from the other one
+                tw, th = _mm_text_size(e['llines'], _MM_LABEL_PT)
+                L = _mmath.hypot(nx, ny) or 1
+                lx += nx / L * (tw / 2 + 0.08)
+                ly += ny / L * (th / 2 + 0.08)
             cv.text(lx, ly, e['llines'], _MM_LABEL_PT, bg='white', colour=_mm_colour(e.get('style', {}).get('color')))
     # loops: a box's way back to itself, beside it
     done = set()
@@ -5327,7 +5346,7 @@ def _mermaid_to_lout(src: str) -> str | None:
                 out.append('@Figure @Location { PageTop } %s' % pobj)
             return '\n@LP\n'.join(out) + '\n@LP\n{}'
     obj = ('{ %.3f } @Scale { %s }' % (f, body)) if f < 0.999 else '{ %s }' % body
-    if H * f > 6.5:
+    if H * f > 10.0:
         # a tall drawing: here if it fits on the page, else at the top of the next page while the text goes on
         # filling this one (a display would move to the next page and leave this one's foot empty)
         _mermaid_floats = True
