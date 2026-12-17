@@ -3544,7 +3544,8 @@ def _mm_flowchart(src: str):
         cv2 = draw(other)
         _b, W2, H2 = cv2.lout()
         if min(1.0, _MM_ROOM_W / W2, _MM_ROOM_H / H2) > 1.3 * f:
-            return cv2
+            cv = cv2
+    _mm_add_title(cv, _mm_title(src))
     return cv
 
 
@@ -5035,6 +5036,226 @@ def _mm_gitgraph(src: str):
     return cv
 
 
+
+# --- mind maps, timelines, quadrant charts, user journeys ---------------------------------------------------------
+
+def _mm_mindmap(src: str):
+    text = re.sub(r'\A\s*---\n.*?\n---[ \t]*\n', '', src.replace('\r', ''), flags=re.S)
+    text = re.sub(r'%%\{.*?\}%%', '', text, flags=re.S)
+    raw = [l for l in text.split('\n') if l.strip() and not l.strip().startswith('%%')][1:]
+    nodes, order, edges, stack = {}, [], [], []
+    shapes = (('((', '))', 'circle'), ('))', '((', 'round'), (')', '(', 'round'), ('{{', '}}', 'hexagon'),
+              ('[', ']', 'rect'), ('(', ')', 'round'))
+    branch = {}
+    for l in raw:
+        s = l.strip()
+        if s.startswith('::icon') or s.startswith(':::'):
+            continue
+        s = re.sub(r':::\s*[\w\s-]+$', '', s).strip()
+        indent = len(l) - len(l.lstrip())
+        label, shape = s, 'round'
+        m = re.match(r'([\w-]*)\s*(.*)$', s)
+        for op, cl, sh in shapes:
+            mm = re.match(r'^([\w-]*)' + re.escape(op) + r'(.*)' + re.escape(cl) + r'\s*$', s)
+            if mm:
+                label, shape = mm.group(2), sh
+                break
+        nid = 'm%d' % len(order)
+        nodes[nid] = {'label': _mm_text(label.strip('"')) or ' ', 'shape': shape, 'style': {}}
+        order.append(nid)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if stack:
+            parent = stack[-1][1]
+            edges.append({'a': parent, 'b': nid, 'label': '', 'arrow': 'no'})
+            branch[nid] = branch.get(parent, nid) if parent != order[0] else nid
+        stack.append((indent, nid))
+    if not order:
+        return None
+    tops = []
+    for n in order[1:]:
+        b = branch.get(n)
+        if b and b not in tops:
+            tops.append(b)
+    for n in order:                                  # each main branch in a colour of its own
+        if n == order[0]:
+            nodes[n]['style'] = {'fill': '#dfe6f3', 'stroke': '#4e5d7a', 'font-weight': 'bold'}
+        elif branch.get(n) in tops:
+            c = _MM_PALETTE[tops.index(branch[n]) % len(_MM_PALETTE)]
+            r, g, b = (int(c[i:i + 2], 16) for i in (1, 3, 5))
+            nodes[n]['style'] = {'fill': '#%02x%02x%02x' % tuple(int(v + (255 - v) * 0.78) for v in (r, g, b)),
+                                 'stroke': c}
+    cv = _MMCanvas()
+    _mm_draw_layered(cv, nodes, order, edges, {}, {}, 'LR')
+    _mm_add_title(cv, _mm_title(src))
+    return cv
+
+
+def _mm_timeline(src: str):
+    body = _mm_body_lines(src)
+    title, periods, sec = _mm_title(src), [], None
+    for st in body:
+        low = st.lower()
+        if low.startswith('title'):
+            title = _mm_text(st[5:].strip())
+        elif low.startswith('section'):
+            sec = _mm_text(st[7:].strip())
+        elif st.startswith(':') and periods:
+            periods[-1]['events'] += [_mm_text(e) for e in st[1:].split(':') if e.strip()]
+        elif low.startswith(('acctitle', 'accdescr')):
+            continue
+        else:
+            parts = [p.strip() for p in st.split(':')]
+            periods.append({'name': _mm_text(parts[0]), 'events': [_mm_text(e) for e in parts[1:] if e], 'sec': sec})
+    if not periods:
+        return None
+    PT = 9.0
+    secs = []
+    for p in periods:
+        if not secs or secs[-1][0] != p['sec']:
+            secs.append([p['sec'], []])
+        secs[-1][1].append(p)
+    colw = 3.0
+    cv = _MMCanvas()
+    has_sec = any(s for s, _ in secs)
+    y_per = 0.9 if has_sec else 0.0
+    x = 0.0
+    col_x = {}
+    for si, (s, ps) in enumerate(secs):
+        c = _mm_colour(_MM_PALETTE[si % len(_MM_PALETTE)])
+        x0 = x
+        for p in ps:
+            col_x[id(p)] = (x + colw / 2, c)
+            x += colw + 0.2
+        if s:
+            lines = _mm_label_lines(s, int(colw * len(ps) * 4))
+            cv.shape('round', (x0 + x - 0.2) / 2, 0.35, x - 0.2 - x0, 0.6, _mm_tint(c, 0.55), c, 0.022, radius=0.1)
+            cv.text((x0 + x - 0.2) / 2, 0.35, lines, PT + 0.5, bold=True)
+    axis_y = y_per + 1.05
+    cv.line([(-0.2, axis_y), (x, axis_y)], head='solid', colour='rgb 0.45 0.48 0.55', width=0.03)
+    for p in periods:
+        cx, c = col_x[id(p)]
+        lines = _mm_label_lines(p['name'], 18)
+        tw, th = _mm_text_size(lines, PT + 0.5, True)
+        cv.shape('round', cx, y_per + 0.4, colw - 0.1, max(0.6, th + 0.25), _mm_tint(c, 0.6), c, 0.022, radius=0.1)
+        cv.text(cx, y_per + 0.4, lines, PT + 0.5, bold=True)
+        y = axis_y + 0.35
+        cv.line([(cx, y_per + 0.4 + max(0.6, th + 0.25) / 2), (cx, axis_y)], colour=c, width=0.03)
+        for e in p['events']:
+            el = _mm_label_lines(e, 20)
+            ew, eh = _mm_text_size(el, PT)
+            cv.line([(cx, y - 0.35), (cx, y)], colour=c, width=0.02, z=0)
+            cv.shape('round', cx, y + (eh + 0.25) / 2, colw - 0.25, eh + 0.25, _mm_tint(c, 0.85), c, 0.02, radius=0.08)
+            cv.text(cx, y + (eh + 0.25) / 2, el, PT)
+            y += eh + 0.25 + 0.2
+    _mm_add_title(cv, title)
+    return cv
+
+
+def _mm_quadrantchart(src: str):
+    body = _mm_body_lines(src)
+    title, xa, ya, quads, pts = _mm_title(src), ('', ''), ('', ''), {}, []
+    for st in body:
+        low = st.lower()
+        if low.startswith('title'):
+            title = _mm_text(st[5:].strip())
+        elif low.startswith('x-axis'):
+            p = st[6:].split('-->')
+            xa = (_mm_text(p[0]), _mm_text(p[1]) if len(p) > 1 else '')
+        elif low.startswith('y-axis'):
+            p = st[6:].split('-->')
+            ya = (_mm_text(p[0]), _mm_text(p[1]) if len(p) > 1 else '')
+        elif re.match(r'quadrant-[1-4]\b', low):
+            quads[int(low[9])] = _mm_text(st[10:].strip())
+        else:
+            m = re.match(r'(.+?)\s*(?::::\s*\S+\s*)?:\s*\[\s*([\d.]+)\s*,\s*([\d.]+)\s*\]', st)
+            if m:
+                pts.append((_mm_text(m.group(1)), float(m.group(2)), float(m.group(3))))
+    S = 9.0
+    cv = _MMCanvas()
+    fills = {1: 'rgb 0.90 0.95 0.90', 2: 'rgb 0.92 0.94 0.98', 3: 'rgb 0.97 0.95 0.92', 4: 'rgb 0.96 0.93 0.95'}
+    for q, (qx, qy) in {1: (1, 0), 2: (0, 0), 3: (0, 1), 4: (1, 1)}.items():
+        cx, cy = qx * S / 2 + S / 4, qy * S / 2 + S / 4
+        cv.shape('rect', cx, cy, S / 2, S / 2, fills[q], 'rgb 1 1 1', 0.03, z=-1)
+        if q in quads:
+            lines = _mm_label_lines(quads[q], 26)
+            cv.text(cx, qy * S / 2 + 0.45, lines, 9.5, bold=True, colour='rgb 0.30 0.33 0.40')
+    for label, px, py in pts:
+        x, y = px * S, (1 - py) * S
+        cv.shape('circle', x, y, 0.26, 0.26, _mm_colour(_MM_PALETTE[0]), 'rgb 1 1 1', 0.02, z=3)
+        cv.text(x, y + 0.32, _mm_label_lines(label, 24), 8.5, bg=None)
+    if xa[0]:
+        cv.text(0.1, S + 0.35, [xa[0]], 9, align='l')
+    if xa[1]:
+        cv.text(S - 0.1, S + 0.35, [xa[1]], 9, align='r')
+    if ya[0]:
+        tw, th = _mm_text_size([ya[0]], 9)
+        cv.text(-0.35, S - 0.1 - tw / 2, [ya[0]], 9, angle=90)
+    if ya[1]:
+        tw, th = _mm_text_size([ya[1]], 9)
+        cv.text(-0.35, 0.1 + tw / 2, [ya[1]], 9, angle=90)
+    _mm_add_title(cv, title)
+    return cv
+
+
+def _mm_journey(src: str):
+    body = _mm_body_lines(src)
+    title, sec, tasks = _mm_title(src), '', []
+    for st in body:
+        low = st.lower()
+        if low.startswith('title'):
+            title = _mm_text(st[5:].strip())
+        elif low.startswith('section'):
+            sec = _mm_text(st[7:].strip())
+        elif ':' in st:
+            p = [x.strip() for x in st.split(':')]
+            try:
+                score = max(1, min(5, int(float(p[1]))))
+            except (ValueError, IndexError):
+                score = 3
+            tasks.append({'name': _mm_text(p[0]), 'score': score, 'who': _mm_text(p[2]) if len(p) > 2 else '', 'sec': sec})
+    if not tasks:
+        return None
+    colw, PT = 2.6, 9.0
+    cv = _MMCanvas()
+    secs = []
+    for t in tasks:
+        if not secs or secs[-1][0] != t['sec']:
+            secs.append([t['sec'], []])
+        secs[-1][1].append(t)
+    x = 0.0
+    top_task = 0.9
+    task_h = max(_mm_text_size(_mm_label_lines(t['name'], 16), PT)[1] for t in tasks) + 0.3
+    track_top = top_task + task_h + 0.4
+    track_h = 2.4
+    for si, (s, ts) in enumerate(secs):
+        c = _mm_colour(_MM_PALETTE[si % len(_MM_PALETTE)])
+        x0 = x
+        for t in ts:
+            cx = x + colw / 2
+            cv.shape('round', cx, top_task + task_h / 2, colw - 0.15, task_h, _mm_tint(c, 0.8), c, 0.022, radius=0.1)
+            cv.text(cx, top_task + task_h / 2, _mm_label_lines(t['name'], 16), PT)
+            y = track_top + track_h * (5 - t['score']) / 4
+            cv.line([(cx, top_task + task_h), (cx, track_top + track_h + 0.3)], dash='dashed',
+                    colour='rgb 0.75 0.77 0.82', width=0.015, z=-1)
+            good = (t['score'] - 1) / 4
+            face = 'rgb %.2f %.2f 0.35' % (0.85 - 0.45 * good, 0.40 + 0.40 * good)
+            cv.shape('circle', cx, y, 0.5, 0.5, face, 'rgb 1 1 1', 0.02, z=3)
+            cv.text(cx, y, [str(t['score'])], 9, bold=True, colour='rgb 1 1 1', z=4)
+            if t['who']:
+                cv.text(cx, track_top + track_h + 0.6, _mm_label_lines(t['who'], 18), 8, colour='rgb 0.35 0.38 0.45')
+            x += colw
+        if s:
+            cv.shape('round', (x0 + x) / 2, 0.35, x - x0 - 0.15, 0.6, _mm_tint(c, 0.5), c, 0.022, radius=0.1)
+            cv.text((x0 + x) / 2, 0.35, _mm_label_lines(s, int((x - x0) * 4)), PT + 0.5, bold=True)
+    for k, lab in ((5, '5'), (3, '3'), (1, '1')):
+        y = track_top + track_h * (5 - k) / 4
+        cv.line([(-0.1, y), (x, y)], colour='rgb 0.88 0.89 0.92', width=0.012, z=-2)
+        cv.text(-0.3, y, [lab], 8, colour='rgb 0.45 0.48 0.55')
+    _mm_add_title(cv, title)
+    return cv
+
+
 # --- the diagram as Lout ----------------------------------------------------------------------------------------
 
 def _mm_kind(src: str) -> str:
@@ -5186,13 +5407,14 @@ def _block_to_lout(block: Block) -> str:
             )
         case BlockType.MERMAID_BLOCK:
             if _output_format != 'html':
-                # the PDF: a flowchart drawn by Lout (no browser draws mermaid here); another kind is described
+                # the PDF: the diagram drawn by Lout (no browser draws mermaid here); a kind not drawn is named
                 drawn = _mermaid_to_lout(block.content)
                 if drawn:
                     return '@LP\n' + drawn
-                kind = (block.content.strip().split() or ['diagram'])[0]
-                return ('@LP\n@CentredDisplay @Box margin { 0.3c } { @I { A %s diagram: shown on the web page of '
-                        'this document; it cannot be drawn in the PDF yet. } }' % lout_escape(kind))
+                kind = _mm_kind(block.content) or 'mermaid'
+                return ('@LP\n@CentredDisplay @Box margin { 0.3c } { @I { This %s diagram is drawn on the web page '
+                        'of this document (the HTML version); the PDF cannot draw this kind of diagram. } }'
+                        % lout_escape(kind))
             _needs_svgmacros = True
             _has_mermaid = True
             return (
