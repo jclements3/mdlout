@@ -4085,10 +4085,9 @@ def _build_html_scaffold(
                 head_parts.append(f'<style>{css_text}</style>')
                 info['highlightjs_css'] = f'{css_path} (inlined)'
             else:
-                head_parts.append(
-                    f'<link rel="stylesheet" href="{_HLJS_CDN_CSS}">'
-                )
-                info['highlightjs_css'] = f'{_HLJS_CDN_CSS} (CDN fallback)'
+                # no local copy: the code stays plain rather than load from the internet (an offline network
+                # never reaches the CDN; --external-assets asks for it)
+                info['highlightjs_css'] = 'not found locally: code not coloured (--external-assets for the CDN)'
             js_text, js_path = _read_text_if_exists(_HLJS_JS_CANDIDATES)
             if js_text is not None:
                 head_parts.append(
@@ -4097,11 +4096,7 @@ def _build_html_scaffold(
                 )
                 info['highlightjs_js'] = f'{js_path} (inlined)'
             else:
-                head_parts.append(
-                    f'<script defer src="{_HLJS_CDN_JS}" '
-                    f'onload="hljs.highlightAll()"></script>'
-                )
-                info['highlightjs_js'] = f'{_HLJS_CDN_JS} (CDN fallback)'
+                info['highlightjs_js'] = 'not found locally: code not coloured (--external-assets for the CDN)'
 
     # ---- Init script --------------------------------------------------------
     # Runs once both KaTeX auto-render and abcjs are loaded. We hook
@@ -6423,7 +6418,8 @@ def main() -> None:
         help='Disable highlight.js syntax highlighting for fenced code '
              'blocks. With highlighting on (default), HTML-mode code blocks '
              'render as a <pre><code class="language-XYZ"> the browser '
-             'colourises via the highlight.js CDN.',
+             'colourises with a local highlight.js (the CDN only with '
+             '--external-assets).',
     )
     parser.add_argument(
         '--no-a11y', action='store_true',
