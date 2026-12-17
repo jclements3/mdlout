@@ -396,7 +396,17 @@ def _lout_string_encode(body: str) -> str:
             out.append('\\015')
         else:
             out.append(ch)
-    return ''.join(out)
+    # Lout stores a word of at most 2047 bytes (MAX_WORD): a longer literal (a big mermaid or SVG block) is a fatal
+    # "word is too long". It is cut into literals of at most 1500 bytes joined by a gap of zero ("a" &0i "b", the
+    # second on a line of its own, as Lout reads lines of at most 2047 bytes): the same text out.
+    pieces, n = [], 0
+    for e in out:
+        if n + len(e) > 1500:
+            pieces.append('" &0i\n"')
+            n = 0
+        pieces.append(e)
+        n += len(e)
+    return ''.join(pieces)
 
 
 def _ph_put(lout_content: str) -> str:
