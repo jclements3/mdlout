@@ -3937,12 +3937,19 @@ def _build_once(args) -> str | None:
             return out
 
         pdf_file = os.path.join(tmpdir, f'{input_stem}.pdf')
-        _run_ps2pdf(
-            ps_file,
-            pdf_file,
-            page_size=str(frontmatter.get('page') or 'A4'),
-            orientation=str(frontmatter.get('orientation') or 'Portrait'),
-        )
+        if shutil.which('ps2pdf'):
+            _run_ps2pdf(
+                ps_file,
+                pdf_file,
+                page_size=str(frontmatter.get('page') or 'A4'),
+                orientation=str(frontmatter.get('orientation') or 'Portrait'),
+            )
+        else:
+            # no Ghostscript: Lout's own PDF back end makes the PDF from the same source (base-14 fonts;
+            # an included EPS picture is left out), so a machine without Ghostscript still gets a PDF
+            print('ps2pdf not found: PDF made by Lout\'s own PDF back end (install Ghostscript for the full one)',
+                  file=sys.stderr)
+            _run_lout(lout_bin, lout_flags + ['-PDF'], lt_file, pdf_file)
 
         out = args.output or f'{input_stem}.pdf'
         shutil.copy2(pdf_file, out)
