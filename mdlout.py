@@ -1428,19 +1428,13 @@ def _parse_grid_table(table_lines: list[str]) -> Block:
 
 
 def _front_matter_signers(text: str) -> list[dict]:
-    """the `signers:` list of a YAML front matter (each `- name:` with its indented keys, such as role)"""
+    """the people a YAML front matter lists: each `- name:` item (under signers:, approvers: or any other list key)
+    with its indented keys, such as role"""
     m = re.match(r'---\n(.*?)\n---', text, re.S)
     if not m:
         return []
-    out, cur, inside = [], None, False
+    out, cur = [], None
     for line in m.group(1).split('\n'):
-        if re.match(r'signers\s*:', line):
-            inside = True
-            continue
-        if inside and re.match(r'\S', line):
-            break
-        if not inside:
-            continue
         a = re.match(r'\s*-\s*name\s*:\s*(.+)', line)
         b = re.match(r'\s+(\w+)\s*:\s*(.+)', line)
         if a:
@@ -1448,6 +1442,8 @@ def _front_matter_signers(text: str) -> list[dict]:
             out.append(cur)
         elif b and cur is not None:
             cur[b.group(1).lower()] = b.group(2).strip().strip('"\'')
+        elif re.match(r'\S', line):
+            cur = None
     return out
 
 
@@ -1458,7 +1454,9 @@ def _add_signature_block(raw: str, frontmatter: dict, body: str) -> str:
     if str(frontmatter.get('signature-block', 'true')).strip().lower() in ('false', 'no', 'off', '0'):
         return body
     signers = _front_matter_signers(raw)
-    flat = ' '.join(body.split()).lower()
+    seen = re.sub(r'<!--.*?-->', ' ', body, flags=re.S)          # a comment is not printed
+    seen = re.sub(r'[*_`\\]', '', seen)                            # nor is Markdown emphasis
+    flat = ' '.join(seen.split()).lower()
     missing = [s for s in signers if ' '.join(s['name'].split()).lower() not in flat]
     if not missing:
         return body
