@@ -478,6 +478,9 @@ def _convert_inline_inner(text: str) -> str:
         global _needs_svgmacros
         _needs_svgmacros = True
         return _ph_put('@Math { "' + _lout_string_encode(body) + '" }')
+    # (a paragraph that opens with an escaped enumerator, "\(a\) National Institute...", as pandoc writes Word's
+    # "(a)": parentheses, not maths)
+    result = re.sub(r'^(\s*)\\\(([A-Za-z0-9]{1,4})\\\)(?=\s)', lambda m: m.group(1) + _ph_put('(' + lout_escape(m.group(2)) + ')'), result)
     result = re.sub(r'\\\((.+?)\\\)', _math_paren_repl, result, flags=re.DOTALL)
 
     # Inline math: $...$ — single-dollar pairs. Avoid $$..$$ adjacency, and
@@ -3033,6 +3036,17 @@ def _find_lout_lib(lout_bin: str) -> list[str]:
         if p.is_dir():
             flags.extend([flag, str(p)])
     return flags
+
+
+def _read_lout_svg(path: str) -> str:
+    """Lout's SVG output: UTF-8, except what it passes through as it came (a mermaid or raw block's text), which is
+    in the Latin-1 bytes Lout was given: each byte that is not part of a UTF-8 character read as Latin-1."""
+    import codecs
+    try:
+        codecs.lookup_error('mdlout-latin1')
+    except LookupError:
+        codecs.register_error('mdlout-latin1', lambda ex: (ex.object[ex.start:ex.end].decode('latin-1'), ex.end))
+    return Path(path).read_bytes().decode('utf-8', errors='mdlout-latin1')
 
 
 def _run_lout(lout_bin: str, lout_flags: list[str], lt_file: str, ps_file: str,
@@ -5654,8 +5668,7 @@ def _build_once(args) -> str | None:
             _run_lout(lout_bin, lout_flags + ['-G'], lt_file, svg_file,
                       env=lout_env)
 
-            with open(svg_file, encoding='utf-8') as f:
-                svg = f.read()
+            svg = _read_lout_svg(svg_file)
             # --inline-raster: optionally base64-inline raster <image href>s
             # so the HTML is fully self-contained. Trigger from CLI flag or
             # `inline-raster: true` in frontmatter. Relative paths resolve
@@ -5787,7 +5800,8 @@ def _build_once(args) -> str | None:
             return out
 
         ps_file = os.path.join(tmpdir, f'{input_stem}.ps')
-        _run_lout(lout_bin, lout_flags, lt_file, ps_file)
+        if args.ps or shutil.which('ps2pdf'):     # without Ghostscript the PostScript is not needed
+            _run_lout(lout_bin, lout_flags, lt_file, ps_file)
 
         if args.ps:
             out = args.output or f'{input_stem}.ps'
@@ -5808,10 +5822,17 @@ def _build_once(args) -> str | None:
             # PDF here, in Python (_svg_pages_to_pdf: the standard PDF fonts, so nothing to embed or install).
             # Should that fail, Lout's own PDF back end (plainer: no drawings) so there is still a PDF.
             svg_pages = os.path.join(tmpdir, f'{input_stem}.pages.svg')
+            # maths (@Math, @DMath) as the PostScript route prints it, its source as text: the SVG back end would
+            # hand it to KaTeX in a browser (a <foreignObject>, which a PDF cannot hold)
+            with open(lt_file, 'rb') as f:
+                lt_bytes = f.read()
+            lt_plain = re.sub(rb'@D?Math \{ ("(?:[^"\\]|\\.)*") \}', rb'{ \1 }', lt_bytes)
+            if lt_plain != lt_bytes:
+                with open(lt_file, 'wb') as f:
+                    f.write(lt_plain)
             try:
                 _run_lout(lout_bin, lout_flags + ['-G'], lt_file, svg_pages, env=lout_env)
-                with open(svg_pages, encoding='utf-8') as f:
-                    svg_text = f.read()
+                svg_text = _read_lout_svg(svg_pages)
                 base = str(Path(args.input).resolve().parent) if args.input != '-' else os.getcwd()
                 note = _svg_pages_to_pdf(svg_text, pdf_file, base_dir=base)
                 print('ps2pdf not found: PDF drawn from Lout\'s SVG pages (standard PDF fonts)'
