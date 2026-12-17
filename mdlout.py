@@ -2641,7 +2641,9 @@ class _MMCanvas:
             return ['@Diamond translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } %s {}' % (P(cx, cy), w, h, opts)]
         # an outline of its own: points from the bottom left corner, y upwards; [c] an arc about c
         s = h * 0.35
-        if kind in ('round', 'state', 'frame'):
+        if kind == 'pie':                             # a slice: its outline given (in the radius's place)
+            pts = radius
+        elif kind in ('round', 'state', 'frame'):
             r = min(radius, h / 2, w / 2)
             pts = [(r, 0), (w - r, 0), '[%.3fc %.3fc]' % (w - r, r), (w, r), (w, h - r), '[%.3fc %.3fc]' % (w - r, h - r),
                    (w - r, h), (r, h), '[%.3fc %.3fc]' % (r, h - r), (0, h - r), (0, r), '[%.3fc %.3fc]' % (r, r), (r, 0)]
@@ -4090,6 +4092,291 @@ def _mm_in_group(g, top, groups) -> bool:
 
 
 _mm_statediagram_v2 = _mm_statediagram
+
+
+
+# --- pie and gantt charts -----------------------------------------------------------------------------------------
+
+_MM_PALETTE = ('#4E79A7', '#F28E2B', '#59A14F', '#E15759', '#76B7B2', '#EDC948', '#B07AA1', '#FF9DA7',
+               '#9C755F', '#BAB0AC')
+_MM_LIGHT = {'#76B7B2', '#EDC948', '#FF9DA7', '#BAB0AC', '#F28E2B'}
+
+
+def _mm_num(s: str) -> str:
+    """a number as printed: no trailing zeros"""
+    v = float(s)
+    return ('%d' % v) if v == int(v) and abs(v) < 1e15 else ('%.4g' % v if abs(v) < 1e5 else '%.0f' % v)
+
+
+def _mm_pie(src: str):
+    body = _mm_body_lines(src)
+    first = re.sub(r'\A\s*---\n.*?\n---[ \t]*\n', '', src.replace('\r', ''), flags=re.S).strip().split('\n')[0]
+    show = 'showdata' in first.lower()
+    title = _mm_title(src)
+    m = re.search(r'\btitle\s+(.+)$', first, re.I)
+    if m:
+        title = _mm_text(m.group(1))
+    data = []
+    for st in body:
+        m = re.match(r'"([^"]*)"\s*:\s*([-+]?[\d.]+(?:e[-+]?\d+)?)\s*$', st, re.I) or \
+            re.match(r"'([^']*)'\s*:\s*([-+]?[\d.]+)\s*$", st)
+        if m:
+            data.append((_mm_text(m.group(1)), float(m.group(2)), m.group(2)))
+            continue
+        if st.lower().startswith('title'):
+            title = _mm_text(st[5:].strip())
+        elif st.lower().startswith('showdata'):
+            show = True
+    data = [d for d in data if d[1] > 0]
+    if not data:
+        return None
+    total = sum(v for _l, v, _s in data)
+    cv = _MMCanvas()
+    R = 2.6
+    cx, cy = R, R
+    ang = 90.0                                       # from twelve o'clock, clockwise as mermaid draws it
+    for i, (label, v, _s) in enumerate(data):
+        col = _MM_PALETTE[i % len(_MM_PALETTE)]
+        sweep = 360.0 * v / total
+        a0, a1 = ang - sweep, ang                    # drawn anticlockwise from a0 to a1
+        if len(data) == 1:
+            cv.shape('circle', cx, cy, 2 * R, 2 * R, _mm_colour(col), 'rgb 1 1 1', 0.03, z=1)
+        else:
+            steps = max(1, int(_mmath.ceil(sweep / 90)))
+            pts = [(R, R)]
+            for k in range(steps + 1):
+                t = _mmath.radians(a0 + (a1 - a0) * k / steps)
+                if k:
+                    pts.append('[%.3fc %.3fc]' % (R, R))
+                pts.append((R + R * _mmath.cos(t), R + R * _mmath.sin(t)))
+            pts.append((R, R))
+            cv.items.append((1, len(cv.items), 'shape', ('pie', cx, cy, 2 * R, 2 * R, _mm_colour(col), 'rgb 1 1 1',
+                                                          0.03, False, pts)))
+        mid = _mmath.radians((a0 + a1) / 2)
+        pct = 100.0 * v / total
+        if pct >= 4:
+            txt = '%.0f%%' % pct if pct >= 10 else '%.1f%%' % pct
+            r = 0.66 * R if len(data) > 1 else 0
+            cv.text(cx + r * _mmath.cos(mid), cy - r * _mmath.sin(mid), [txt], 9, bold=True,
+                    colour='rgb 0.12 0.12 0.14' if col in _MM_LIGHT else 'rgb 1 1 1', z=5)
+        ang = a0
+    # the legend: a swatch, the label, its value and share
+    lx, ly = 2 * R + 0.8, R - (len(data) * 0.55) / 2 + 0.275
+    for i, (label, v, s) in enumerate(data):
+        col = _MM_PALETTE[i % len(_MM_PALETTE)]
+        y = ly + i * 0.55
+        cv.shape('rect', lx + 0.15, y, 0.3, 0.3, _mm_colour(col), _mm_colour(col), 0.01, z=2)
+        pct = 100.0 * v / total
+        extra = ('%s, ' % _mm_num(s) if show else '') + ('%.1f%%' % pct)
+        lines = _mm_label_lines('%s (%s)' % (label, extra), 44)
+        cv.text(lx + 0.45, y + (_mm_text_size(lines, 9.5)[1] - 0.335) / 2, lines, 9.5, align='l')
+    _mm_add_title(cv, title)
+    return cv
+
+
+def _mm_gantt(src: str):
+    import datetime as _dt
+    body = _mm_body_lines(src)
+    title, fmt, axis_fmt, excludes = _mm_title(src), 'YYYY-MM-DD', None, set()
+    sections, tasks = [], []
+    cur = None
+    for st in body:
+        low = st.lower()
+        if low.startswith('title'):
+            title = _mm_text(st[5:].strip())
+        elif low.startswith('dateformat'):
+            fmt = st[10:].strip()
+        elif low.startswith('axisformat'):
+            axis_fmt = st[10:].strip()
+        elif low.startswith('excludes'):
+            excludes |= {x.strip().lower() for x in st[8:].split(',')}
+        elif low.startswith(('todaymarker', 'tickinterval', 'includes', 'weekday', 'acctitle', 'accdescr',
+                             'inclusiveenddates', 'topaxis', 'displaymode')):
+            continue
+        elif low.startswith('section'):
+            cur = _mm_text(st[7:].strip())
+            sections.append(cur)
+        elif ':' in st:
+            name, meta = st.split(':', 1)
+            tasks.append({'name': _mm_text(name), 'meta': [x.strip() for x in meta.split(',')], 'section': cur})
+    if not tasks:
+        return None
+    pyfmt = fmt
+    for a, b in (('YYYY', '%Y'), ('YY', '%y'), ('MM', '%m'), ('DD', '%d'), ('HH', '%H'), ('mm', '%M'), ('ss', '%S'),
+                 ('Do', '%d')):
+        pyfmt = pyfmt.replace(a, b)
+
+    def parse_date(s):
+        s = s.strip()
+        for f in (pyfmt, '%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%dT%H:%M'):
+            try:
+                return _dt.datetime.strptime(s, f)
+            except ValueError:
+                pass
+        if fmt.strip() in ('X', 'x') and re.fullmatch(r'\d+', s):
+            return _dt.datetime.fromtimestamp(int(s) / (1000 if fmt.strip() == 'x' else 1), _dt.timezone.utc).replace(tzinfo=None)
+        return None
+    skip_we = 'weekends' in excludes
+    skip_days = set()
+    for x in excludes:
+        d = parse_date(x)
+        if d:
+            skip_days.add(d.date())
+
+    def excluded(d):
+        return (skip_we and d.weekday() >= 5) or d.date() in skip_days
+
+    def add(start, dur):
+        m = re.fullmatch(r'([\d.]+)\s*(ms|s|m|h|d|w|M|y)', dur.strip())
+        if not m:
+            return None
+        n, u = float(m.group(1)), m.group(2)
+        if u == 'd' and (skip_we or skip_days):
+            d, left = start, n
+            while left > 1e-9:
+                d += _dt.timedelta(days=1)
+                if not excluded(d - _dt.timedelta(days=1)):
+                    left -= 1
+            return d
+        delta = {'ms': _dt.timedelta(milliseconds=n), 's': _dt.timedelta(seconds=n), 'm': _dt.timedelta(minutes=n),
+                 'h': _dt.timedelta(hours=n), 'd': _dt.timedelta(days=n), 'w': _dt.timedelta(weeks=n),
+                 'M': _dt.timedelta(days=30.44 * n), 'y': _dt.timedelta(days=365.25 * n)}[u]
+        return start + delta
+    ids, prev_end = {}, None
+    for t in tasks:
+        meta = list(t['meta'])
+        tags = set()
+        while meta and meta[0].lower() in ('done', 'active', 'crit', 'milestone'):
+            tags.add(meta.pop(0).lower())
+        tid = None
+        if len(meta) >= 3:
+            tid = meta.pop(0)
+        start = end = None
+        if len(meta) == 2:
+            s0, e0 = meta
+            if re.fullmatch(r'[A-Za-z_][\w-]*', s0) and not parse_date(s0) and not s0.lower().startswith('after'):
+                tid, s0 = s0, None                    # id, duration
+            if s0 is None:
+                start = prev_end
+            elif s0.lower().startswith('after'):
+                ends = [ids[x]['end'] for x in s0.split()[1:] if x in ids]
+                start = max(ends) if ends else prev_end
+            else:
+                start = parse_date(s0)
+        elif len(meta) == 1:
+            e0 = meta[0]
+            start = prev_end
+        else:
+            continue
+        if start is None:
+            continue
+        if e0.lower().startswith('until'):
+            sts = [ids[x]['start'] for x in e0.split()[1:] if x in ids]
+            end = min(sts) if sts else None
+        else:
+            end = add(start, e0) if re.fullmatch(r'[\d.]+\s*(ms|s|m|h|d|w|M|y)', e0.strip()) else parse_date(e0)
+        if end is None:
+            end = start
+        if parse_date(e0) and end == parse_date(e0) and fmt.strip() in ('YYYY-MM-DD',) and end > start:
+            pass
+        t.update(start=start, end=end, tags=tags)
+        if tid:
+            ids[tid] = t
+        prev_end = end
+    tasks = [t for t in tasks if 'start' in t]
+    if not tasks:
+        return None
+    t0 = min(t['start'] for t in tasks)
+    t1 = max(t['end'] for t in tasks)
+    if t1 <= t0:
+        t1 = t0 + _dt.timedelta(days=1)
+    span = (t1 - t0).total_seconds()
+    NPT = 9.0
+    name_lines = {id(t): _mm_label_lines(t['name'], 34) for t in tasks}
+    name_w = min(6.0, max(_mm_text_size(l, NPT)[0] for l in name_lines.values()) + 0.3)
+    sec_lines = {s: _mm_label_lines(s, 40) for s in sections if s}
+    chart_w = max(6.0, _MM_ROOM_W - name_w - 0.2)
+    x0 = name_w + 0.2
+
+    def X(d):
+        return x0 + chart_w * (d - t0).total_seconds() / span
+    # ticks: a round step giving 5 to 12 of them
+    days = span / 86400
+    steps = [(1 / 24, 'h'), (3 / 24, 'h'), (6 / 24, 'h'), (12 / 24, 'h'), (1, 'd'), (2, 'd'), (7, 'w'), (14, 'w'),
+             (30.44, 'M'), (91.3, 'M'), (182.6, 'M'), (365.25, 'y')]
+    step = next((s for s in steps if days / s[0] <= 10), steps[-1])
+    ticks = []
+    if step[1] in ('M', 'y'):
+        months = max(1, round(step[0] / 30.44))
+        d = _dt.datetime(t0.year, t0.month, 1)
+        while d <= t1:
+            if d >= t0:
+                ticks.append(d)
+            mo = d.month - 1 + months
+            d = _dt.datetime(d.year + mo // 12, mo % 12 + 1, 1)
+    else:
+        d = _dt.datetime(t0.year, t0.month, t0.day)
+        if step[1] == 'w':
+            d -= _dt.timedelta(days=d.weekday())
+        while d <= t1:
+            if d >= t0:
+                ticks.append(d)
+            d += _dt.timedelta(days=step[0])
+    pyax = axis_fmt or ('%H:%M' if step[1] == 'h' else '%b %Y' if step[1] in ('M', 'y') else '%Y-%m-%d' if days > 60 else '%b %d')
+    cv = _MMCanvas()
+    ROW = 0.58
+    y = 0.75
+    rows = []
+    last_sec = object()
+    for t in tasks:
+        if t['section'] != last_sec:
+            last_sec = t['section']
+            if t['section']:
+                rows.append(('sec', t['section'], y))
+                y += 0.55
+        nl = name_lines[id(t)]
+        h = max(ROW, _mm_text_size(nl, NPT)[1] + 0.22)
+        rows.append(('task', t, y, h))
+        y += h
+    y_end = y + 0.1
+    # bands for the sections, alternately shaded
+    band_starts = [i for i, r in enumerate(rows) if r[0] == 'sec']
+    for k, i in enumerate(band_starts):
+        top = rows[i][2]
+        bot = rows[band_starts[k + 1]][2] if k + 1 < len(band_starts) else y_end
+        if k % 2 == 0:
+            cv.shape('rect', (x0 + chart_w + 0.0) / 2, (top + bot) / 2, x0 + chart_w, bot - top, 'rgb 0.955 0.962 0.975',
+                     'rgb 0.955 0.962 0.975', 0.005, z=-2)
+    for d in ticks:
+        x = X(d)
+        cv.line([(x, 0.6), (x, y_end)], colour='rgb 0.82 0.84 0.88', width=0.015, z=-1)
+        try:
+            lab = d.strftime(pyax)
+        except ValueError:
+            lab = d.strftime('%Y-%m-%d')
+        cv.text(x, 0.35, [lab], 8, colour='rgb 0.35 0.38 0.45')
+    cv.line([(x0, 0.6), (x0 + chart_w, 0.6)], colour='rgb 0.55 0.58 0.65', width=0.02, z=-1)
+    styles = {'crit': ('rgb 0.89 0.45 0.45', 'rgb 0.70 0.20 0.20'), 'active': ('rgb 0.76 0.81 0.96', 'rgb 0.30 0.40 0.75'),
+              'done': ('rgb 0.80 0.81 0.83', 'rgb 0.50 0.52 0.56'), '': ('rgb 0.50 0.61 0.82', 'rgb 0.27 0.36 0.58')}
+    for r in rows:
+        if r[0] == 'sec':
+            cv.text(0.0, r[2] + 0.28, sec_lines.get(r[1], [r[1]]), 9.5, bold=True, align='l', colour='rgb 0.15 0.18 0.25')
+            continue
+        _k, t, top, h = r
+        cy = top + h / 2
+        cv.text(name_w, cy, name_lines[id(t)], NPT, align='r')
+        if 'milestone' in t['tags']:
+            mx = X(t['start'] + (t['end'] - t['start']) / 2)
+            cv.shape('diamond', mx, cy, 0.36, 0.36, 'rgb 0.20 0.22 0.27', 'rgb 0.20 0.22 0.27', 0.02, z=2)
+            continue
+        key = 'crit' if 'crit' in t['tags'] else 'active' if 'active' in t['tags'] else 'done' if 'done' in t['tags'] else ''
+        fill, stroke = styles[key]
+        if 'crit' in t['tags'] and 'done' in t['tags']:
+            fill = 'rgb 0.93 0.75 0.75'
+        xa, xb = X(t['start']), X(t['end'])
+        cv.shape('round', (xa + xb) / 2, cy, max(0.08, xb - xa), h - 0.18, fill, stroke, 0.02, z=2, radius=0.06)
+    _mm_add_title(cv, title)
+    return cv
 
 
 # --- the diagram as Lout ----------------------------------------------------------------------------------------
