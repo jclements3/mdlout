@@ -1964,6 +1964,7 @@ def _heading_inline(content: str) -> str:
 # caller says in the text that the diagram is on the web page.
 # ---------------------------------------------------------------------------
 import math as _mmath
+import unicodedata as _mm_udata
 
 _MM_SHAPES = (            # opening, closing, shape: longest openings first
     ('(((', ')))', 'dcircle'), ('([', '])', 'stadium'), ('[[', ']]', 'subroutine'), ('[(', ')]', 'cyl'),
@@ -2033,6 +2034,10 @@ def _mm_text(t: str) -> str:
     t = re.sub(r'</?(?:b|strong|i|em|u|span|small|sup|sub)\b[^>]*>', '', t, flags=re.I)
     t = re.sub(r'`', '', t)
     t = re.sub(r'\bfa[bsrlk]?:fa-[\w-]+\s*', '', t)            # a Font Awesome icon: no such font in the PDF
+    # a symbol or emoji the fonts have not (a check mark, a clock, a pictogram) is left out rather than printed
+    # as a question mark; a letter stays (so a missing letter is still seen)
+    t = ''.join(c for c in t if ord(c) < 256 or c in _LOUT_GLYPH or not _mm_udata.category(c).startswith(('S', 'C')))
+    t = re.sub(r'(?<=\S) {2,}', ' ', t)
     return t.strip() if t.strip() else t
 
 
@@ -3467,6 +3472,8 @@ def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, gre
     for eis in pairs.values():
         for i, ei in enumerate(eis):
             offset[ei] = (i - (len(eis) - 1) / 2) * 0.44
+    label_at = {ei: tuple(lay['labels'][ei]) + _mm_text_size(e['llines'], _MM_LABEL_PT)
+                for ei, e in enumerate(edefs) if e['llines'] and ei in lay['labels']}
     for ei, e in enumerate(edefs):
         if e.get('arrow') == 'hidden':
             continue
@@ -3497,11 +3504,17 @@ def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, gre
             if offset.get(ei):
                 lx += (pts[0][0] + pts[-1][0]) / 2 - (lay['paths'][ei][0][0] + lay['paths'][ei][-1][0]) / 2
                 ly += (pts[0][1] + pts[-1][1]) / 2 - (lay['paths'][ei][0][1] + lay['paths'][ei][-1][1]) / 2
-                # beside its own line, away from the other one
+                # beside its own line, away from the other one, unless another label is there
                 tw, th = _mm_text_size(e['llines'], _MM_LABEL_PT)
                 L = _mmath.hypot(nx, ny) or 1
-                lx += nx / L * (tw / 2 + 0.08)
-                ly += ny / L * (th / 2 + 0.08)
+                for k in (1, 0, -1, 2):
+                    px, py = lx + k * nx / L * (tw / 2 + 0.08), ly + k * ny / L * (th / 2 + 0.08)
+                    if not any(abs(px - ox) < (tw + ow) / 2 + 0.12 and abs(py - oy) < (th + oh) / 2 + 0.06
+                               for ej, (ox, oy, ow, oh) in label_at.items() if ej != ei):
+                        lx, ly = px, py
+                        break
+            if ei in label_at:
+                label_at[ei] = (lx, ly) + label_at[ei][2:]
             cv.text(lx, ly, e['llines'], _MM_LABEL_PT, bg='white', colour=_mm_colour(e.get('style', {}).get('color')))
     # loops: a box's way back to itself, beside it
     done = set()
