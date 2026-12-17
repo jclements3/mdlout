@@ -3358,7 +3358,7 @@ def _mm_node_look(nd: dict) -> dict:
 
 
 def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, grefs=frozenset(), text_of=None,
-                     draw_node=None):
+                     draw_node=None, side_room=None):
     """lay out and draw a graph of boxes: nodes id -> {label, shape, style}; edges dicts a, b, label, arrow, ...;
     groups id -> {title, parent}. text_of(n) gives a node's lines; draw_node(cv, n, cx, cy, w, h) draws a node
     of a kind of its own (and sizes come from nodes[n]['size'] then)."""
@@ -3395,7 +3395,11 @@ def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, gre
             if ll:
                 loop_labels.setdefault(e['a'], []).extend(ll)
         edefs.append(dict(e, lsize=lsize, llines=ll))
+    self_room = dict(loops)
+    for n, room in (side_room or {}).items():
+        loops[n] = loops.get(n, 0) + room
     lay = _mm_layered(sizes, edefs, gdefs, node_group, direction, grefs, loops)
+    lay['self_room'] = self_room
     C = lay['centres']
     # the frames, outer ones first, each title at its top left
     for g, (x0, y0, x1, y1) in sorted(lay['frames'].items(), key=lambda t: lay['depth'][t[0]]):
@@ -3485,7 +3489,7 @@ def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, gre
             tx = cx + (h * 0.15 if sh == 'odd' else 0)
             ty = cy + (0.08 if sh == 'cyl' else 0)
             cv.text(tx, ty, lines[n], pt, bold=lk['bold'], colour=lk['colour'])
-    return lay
+    return lay, sizes
 
 
 def _mm_flowchart(src: str):
@@ -3880,6 +3884,212 @@ def _mm_sequencediagram(src: str):
                 cv.text(X[p], t + h / 2, lines, PT)
     _mm_add_title(cv, title)
     return cv
+
+
+
+# --- state diagrams ----------------------------------------------------------------------------------------------
+
+def _mm_statediagram(src: str):
+    body = _mm_body_lines(src)
+    nodes, order, edges, groups, node_group = {}, [], [], {}, {}
+    classes, class_lines, notes, desc = {}, [], [], {}
+    direction = 'TD'
+    scope = [None]
+
+    def node(nid, as_target=False):
+        nid = nid.strip()
+        if nid == '[*]':
+            sc = scope[-1] or ''
+            nid = ('__end_' if as_target else '__start_') + sc
+            if nid not in nodes:
+                nodes[nid] = {'label': '', 'shape': 'ring' if as_target else 'dot', 'style': {},
+                              'size': (0.42, 0.42) if as_target else (0.36, 0.36)}
+                order.append(nid)
+                if scope[-1]:
+                    node_group[nid] = scope[-1]
+            return nid
+        m = re.match(r'(.*?):::\s*([\w-]+)$', nid)
+        if m:
+            nid = m.group(1).strip()
+            class_lines.append(([nid], m.group(2)))
+        if nid not in nodes:
+            nodes[nid] = {'label': nid, 'shape': 'round', 'style': {}}
+            order.append(nid)
+            if scope[-1] and nid not in groups:
+                node_group[nid] = scope[-1]
+        return nid
+    i = 0
+    while i < len(body):
+        st = body[i]
+        i += 1
+        low = st.lower()
+        if low.startswith('direction '):
+            if len(scope) == 1:
+                d = st.split()[1].upper()
+                direction = {'TB': 'TD'}.get(d, d)
+            continue
+        if low.startswith(('hide ', 'scale ', 'acctitle', 'accdescr', 'title')) or st == '--':
+            continue
+        if st == '}':
+            if len(scope) > 1:
+                scope.pop()
+            continue
+        if low.startswith('classdef '):
+            p = st.split(None, 2)
+            if len(p) == 3:
+                for c in p[1].split(','):
+                    classes[c] = _mm_style(p[2])
+            continue
+        if low.startswith('class '):
+            p = st.split()
+            if len(p) >= 3:
+                class_lines.append((p[1].split(','), p[2]))
+            continue
+        if low.startswith('style '):
+            p = st.split(None, 2)
+            if len(p) == 3:
+                for nid in p[1].split(','):
+                    nodes[node(nid)]['style'].update(_mm_style(p[2]))
+            continue
+        m = re.match(r'note\s+(left of|right of)\s+([^:]+?)\s*(?::\s*(.*))?$', st, re.I)
+        if m:
+            text = m.group(3)
+            if text is None:                          # a note over several lines, up to "end note"
+                lines = []
+                while i < len(body) and body[i].lower() != 'end note':
+                    lines.append(body[i])
+                    i += 1
+                i += 1
+                text = '<br>'.join(lines)
+            notes.append((node(m.group(2)), m.group(1).lower().split()[0], _mm_text(text)))
+            continue
+        m = re.match(r'state\s+(?:"([^"]*)"\s+as\s+(\S+)|(\S+?))\s*(<<\s*(fork|join|choice)\s*>>)?\s*(\{)?\s*$', st, re.I)
+        if m:
+            label, nid = (m.group(1), m.group(2)) if m.group(2) else (None, m.group(3))
+            if m.group(5):
+                kind = m.group(5).lower()
+                n = node(nid)
+                nodes[n]['shape'] = 'choice' if kind == 'choice' else 'bar'
+                nodes[n]['label'] = ''
+            elif m.group(6):                          # a composite state: a frame round its states
+                groups[nid] = {'title': _mm_text(label) if label else nid, 'parent': scope[-1]}
+                if nid in node_group:
+                    del node_group[nid]
+                scope.append(nid)
+            else:
+                n = node(nid)
+                if label:
+                    nodes[n]['label'] = _mm_text(label)
+            continue
+        m = re.match(r'(.+?)\s*(-->|<--)\s*(.+?)\s*(?::\s*(.*))?$', st)
+        if m:
+            a, op, b, label = m.group(1), m.group(2), m.group(3), m.group(4) or ''
+            if op == '<--':
+                a, b = b, a
+            a, b = node(a), node(b, as_target=True)
+            edges.append({'a': a, 'b': b, 'label': _mm_text(label), 'arrow': 'yes'})
+            continue
+        m = re.match(r'([\w.\-]+)\s*:\s*(.*)$', st)
+        if m:                                         # a state's description
+            n = node(m.group(1))
+            desc.setdefault(n, []).append(_mm_text(m.group(2)))
+            continue
+        if re.match(r'^[\w.\-]+$', st):
+            node(st)
+    for ids, c in class_lines:
+        for nid in ids:
+            if nid in nodes:
+                nodes[nid]['style'] = dict(classes.get(c, {}), **nodes[nid]['style'])
+    # a composite state with states inside is a frame; an arrow to it ends on the frame
+    grefs = set()
+    for g in groups:
+        has = any(node_group.get(n) == g or (node_group.get(n) and _mm_in_group(node_group[n], g, groups))
+                  for n in order)
+        if g in nodes:
+            if has:
+                del nodes[g]
+                order.remove(g)
+                grefs.add(g)
+        elif not has:
+            nodes[g] = {'label': groups[g]['title'], 'shape': 'round', 'style': {}}
+            order.append(g)
+    if not order:
+        return None
+    horiz = direction in ('LR', 'RL')
+    for n in order:
+        nd = nodes[n]
+        if nd['shape'] == 'bar':
+            nd['size'] = (0.14, 1.8) if horiz else (1.8, 0.14)
+            nd['style'] = dict({'fill': '#333844', 'stroke': '#333844'}, **nd['style'])
+            nd['shape'] = 'rect'
+        elif nd['shape'] == 'choice':
+            nd['size'] = (0.6, 0.6)
+            nd['shape'] = 'diamond'
+        elif nd['shape'] == 'round' and n in desc:
+            name = _mm_label_lines(nd['label'], 30)
+            dl = [l for d in desc[n] for l in _mm_label_lines(d, 36)]
+            tw1, th1 = _mm_text_size(name, _MM_TEXT_PT, True)
+            tw2, th2 = _mm_text_size(dl, 9)
+            nd['size'] = (max(tw1, tw2) + 0.6, th1 + th2 + 0.65)
+            nd['desc'] = (name, dl, th1, th2)
+    note_room = {}
+    note_sizes = []
+    for n, where, text in notes:
+        lines = _mm_label_lines(text, 30)
+        tw, th = _mm_text_size(lines, 9)
+        note_sizes.append((n, where, lines, tw + 0.4, th + 0.3))
+        note_room[n] = note_room.get(n, 0) + 0.5 + ((th + 0.3) if horiz else (tw + 0.4))
+
+    def draw_node(cv, n, cx, cy, w, h):
+        nd = nodes[n]
+        lk = _mm_node_look(nd)
+        if nd['shape'] == 'dot':
+            cv.shape('dot', cx, cy, w, h, lk['fill'] if 'fill' in nd['style'] else _MM_INK, _MM_INK, 0.02)
+            return True
+        if nd['shape'] == 'ring':
+            cv.shape('circle', cx, cy, w, h, 'rgb 1 1 1', _MM_INK, 0.03)
+            cv.shape('dot', cx, cy, w * 0.55, h * 0.55, _MM_INK, _MM_INK, 0.02)
+            return True
+        if 'desc' in nd:
+            name, dl, th1, th2 = nd['desc']
+            cv.shape('round', cx, cy, w, h, lk['fill'], lk['stroke'], lk['width'], lk['dash'])
+            top = cy - h / 2
+            cv.text(cx, top + 0.22 + th1 / 2, name, _MM_TEXT_PT, bold=True, colour=lk['colour'])
+            cv.line([(cx - w / 2, top + th1 + 0.42), (cx + w / 2, top + th1 + 0.42)], colour=lk['stroke'], width=0.02, z=3)
+            cv.text(cx, top + th1 + 0.42 + 0.2 + th2 / 2, dl, 9, colour=lk['colour'])
+            return True
+        return False
+    cv = _MMCanvas()
+    lay, sizes = _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, grefs,
+                                  draw_node=draw_node, side_room=note_room)
+    placed = {}
+    for n, where, lines, w, h in note_sizes:
+        (cx, cy), (nw, nh) = lay['centres'][n], sizes[n]
+        k = placed.get(n, lay['self_room'].get(n, 0))
+        if horiz:
+            x, y = cx, cy + nh / 2 + 0.5 + k + h / 2
+            a, b = (cx, cy + nh / 2), (x, y - h / 2)
+            placed[n] = k + h + 0.5
+        else:
+            x, y = cx + nw / 2 + 0.5 + k + w / 2, cy
+            a, b = (cx + nw / 2, cy), (x - w / 2, y)
+            placed[n] = k + w + 0.5
+        cv.line([a, b], dash='dashed', colour=_MM_NOTE_LINE, width=0.02)
+        cv.shape('folded', x, y, w, h, _MM_NOTE_FILL, _MM_NOTE_LINE, 0.022, z=3)
+        cv.text(x, y, lines, 9)
+    _mm_add_title(cv, _mm_title(src))
+    return cv
+
+
+def _mm_in_group(g, top, groups) -> bool:
+    while g is not None:
+        if g == top:
+            return True
+        g = groups[g]['parent'] if g in groups else None
+    return False
+
+
+_mm_statediagram_v2 = _mm_statediagram
 
 
 # --- the diagram as Lout ----------------------------------------------------------------------------------------
