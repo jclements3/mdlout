@@ -3661,6 +3661,934 @@ def _page_size_pt(name: str | None, orientation: str | None) -> tuple[int, int]:
     return w, h
 
 
+
+import math  # noqa: E402
+import urllib.parse  # noqa: E402
+import zlib  # noqa: E402
+import xml.etree.ElementTree as ET  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# SVG -> PDF without Ghostscript
+# ---------------------------------------------------------------------------
+# Where ps2pdf is not installed, the PDF is drawn from the pages of Lout's own
+# SVG back end (lout -G): text, paths, shapes, colours, images. The fonts are
+# the PDF standard fonts (Times, Helvetica, Courier, Symbol, ZapfDingbats):
+# every PDF reader has them, and their metrics are the ones Lout set the text
+# with, so nothing is embedded and nothing extra is needed: Python alone.
+# Not drawn: links, clipping and CSS styles; a texture fill becomes a tint.
+
+_SVGPDF_SYMBOL = '20:20 21:21 23:23 25:25 26:26 28:28 29:29 2b:2b 2c:2c 2e:2e 2f:2f 30:30 31:31 32:32 33:33 34:34 35:35 36:36 37:37 38:38 39:39 3a:3a 3b:3b 3c:3c 3d:3d 3e:3e 3f:3f 5b:5b 5d:5d 5f:5f 7b:7b 7c:7c 7d:7d a9:e3 ac:d8 ae:e2 b0:b0 b1:b1 b5:6d d7:b4 f7:b8 192:a6 391:41 392:42 393:47 394:44 395:45 396:5a 397:48 398:51 399:49 39a:4b 39b:4c 39c:4d 39d:4e 39e:58 39f:4f 3a0:50 3a1:52 3a3:53 3a4:54 3a5:55 3a6:46 3a7:43 3a8:59 3a9:57 3b1:61 3b2:62 3b3:67 3b4:64 3b5:65 3b6:7a 3b7:68 3b8:71 3b9:69 3ba:6b 3bb:6c 3bd:6e 3be:78 3bf:6f 3c0:70 3c1:72 3c2:56 3c3:73 3c4:74 3c5:75 3c6:66 3c7:63 3c8:79 3c9:77 3d1:4a 3d2:a1 3d5:6a 3d6:76 2022:b7 2026:bc 2032:a2 2033:b2 203e:60 2044:a4 2111:c1 2118:c3 211c:c2 2122:e4 2135:c0 2190:ac 2191:ad 2192:ae 2193:af 2194:ab 21b5:bf 21d0:dc 21d1:dd 21d2:de 21d3:df 21d4:db 2200:22 2202:b6 2203:24 2205:c6 2207:d1 2208:ce 2209:cf 220b:27 220f:d5 2211:e5 2212:2d 2217:2a 221a:d6 221d:b5 221e:a5 2220:d0 2227:d9 2228:da 2229:c7 222a:c8 222b:f2 2234:5c 223c:7e 2245:40 2248:bb 2260:b9 2261:ba 2264:a3 2265:b3 2282:cc 2283:c9 2284:cb 2286:cd 2287:ca 2295:c5 2297:c4 22a5:5e 22c5:d7 2320:f3 2321:f5 239b:e6 239c:e7 239d:e8 239e:f6 239f:f7 23a0:f8 23a1:e9 23a2:ea 23a3:eb 23a4:f9 23a5:fa 23a6:fb 23a7:ec 23a8:ed 23a9:ee 23aa:ef 23ab:fc 23ac:fd 23ad:fe 23ae:f4 23af:be 23d0:bd 25ca:e0 2660:aa 2663:a7 2665:a9 2666:a8 27e8:e1 27e9:f1'
+_SVGPDF_DINGBATS_TABLE = '20:20 2192:d5 2194:d6 2195:d7 2460:ac 2461:ad 2462:ae 2463:af 2464:b0 2465:b1 2466:b2 2467:b3 2468:b4 2469:b5 25a0:6e 25b2:73 25bc:74 25c6:75 25cf:6c 25d7:77 2605:48 260e:25 261b:2a 261e:2b 2660:ab 2663:a8 2665:aa 2666:a9 2701:21 2702:22 2703:23 2704:24 2706:26 2707:27 2708:28 2709:29 270c:2c 270d:2d 270e:2e 270f:2f 2710:30 2711:31 2712:32 2713:33 2714:34 2715:35 2716:36 2717:37 2718:38 2719:39 271a:3a 271b:3b 271c:3c 271d:3d 271e:3e 271f:3f 2720:40 2721:41 2722:42 2723:43 2724:44 2725:45 2726:46 2727:47 2729:49 272a:4a 272b:4b 272c:4c 272d:4d 272e:4e 272f:4f 2730:50 2731:51 2732:52 2733:53 2734:54 2735:55 2736:56 2737:57 2738:58 2739:59 273a:5a 273b:5b 273c:5c 273d:5d 273e:5e 273f:5f 2740:60 2741:61 2742:62 2743:63 2744:64 2745:65 2746:66 2747:67 2748:68 2749:69 274a:6a 274b:6b 274d:6d 274f:6f 2750:70 2751:71 2752:72 2756:76 2758:78 2759:79 275a:7a 275b:7b 275c:7c 275d:7d 275e:7e 2761:a1 2762:a2 2763:a3 2764:a4 2765:a5 2766:a6 2767:a7 2776:b6 2777:b7 2778:b8 2779:b9 277a:ba 277b:bb 277c:bc 277d:bd 277e:be 277f:bf 2780:c0 2781:c1 2782:c2 2783:c3 2784:c4 2785:c5 2786:c6 2787:c7 2788:c8 2789:c9 278a:ca 278b:cb 278c:cc 278d:cd 278e:ce 278f:cf 2790:d0 2791:d1 2792:d2 2793:d3 2794:d4 2798:d8 2799:d9 279a:da 279b:db 279c:dc 279d:dd 279e:de 279f:df 27a0:e0 27a1:e1 27a2:e2 27a3:e3 27a4:e4 27a5:e5 27a6:e6 27a7:e7 27a8:e8 27a9:e9 27aa:ea 27ab:eb 27ac:ec 27ad:ed 27ae:ee 27af:ef 27b1:f1 27b2:f2 27b3:f3 27b4:f4 27b5:f5 27b6:f6 27b7:f7 27b8:f8 27b9:f9 27ba:fa 27bb:fb 27bc:fc 27bd:fd 27be:fe'
+_SVGPDF_DINGBATS = None   # made from the table at first use
+
+_SVGPDF_TEXT_EXTRA = [(0xFB01, 'fi'), (0xFB02, 'fl'), (0x2044, 'fraction'), (0x0131, 'dotlessi'), (0x02D8, 'breve'),
+                      (0x02D9, 'dotaccent'), (0x02DA, 'ring'), (0x02DD, 'hungarumlaut'), (0x02DB, 'ogonek'),
+                      (0x02C7, 'caron'), (0x2212, 'minus'), (0x0141, 'Lslash'), (0x0142, 'lslash')]
+_SVGPDF_EXTRA_CODE = {u: 16 + i for i, (u, _) in enumerate(_SVGPDF_TEXT_EXTRA)}
+_SVGPDF_NAMED = {'black': (0, 0, 0), 'white': (1, 1, 1), 'red': (1, 0, 0), 'green': (0, 0.5, 0), 'blue': (0, 0, 1),
+                 'gray': (0.5, 0.5, 0.5), 'grey': (0.5, 0.5, 0.5), 'yellow': (1, 1, 0), 'orange': (1, 0.65, 0),
+                 'purple': (0.5, 0, 0.5), 'navy': (0, 0, 0.5), 'silver': (0.75, 0.75, 0.75), 'lightgray': (0.83, 0.83, 0.83),
+                 'lightgrey': (0.83, 0.83, 0.83), 'darkgray': (0.66, 0.66, 0.66), 'darkgrey': (0.66, 0.66, 0.66),
+                 'crimson': (0.86, 0.08, 0.24), 'steelblue': (0.27, 0.51, 0.71), 'teal': (0, 0.5, 0.5),
+                 'maroon': (0.5, 0, 0), 'olive': (0.5, 0.5, 0), 'lime': (0, 1, 0), 'aqua': (0, 1, 1), 'cyan': (0, 1, 1),
+                 'fuchsia': (1, 0, 1), 'magenta': (1, 0, 1), 'gold': (1, 0.84, 0), 'brown': (0.65, 0.16, 0.16),
+                 'pink': (1, 0.75, 0.8), 'darkred': (0.55, 0, 0), 'darkblue': (0, 0, 0.55), 'darkgreen': (0, 0.39, 0),
+                 'lightblue': (0.68, 0.85, 0.9), 'lightgreen': (0.56, 0.93, 0.56), 'whitesmoke': (0.96, 0.96, 0.96),
+                 'gainsboro': (0.86, 0.86, 0.86), 'slategray': (0.44, 0.5, 0.56), 'dimgray': (0.41, 0.41, 0.41),
+                 'tomato': (1, 0.39, 0.28), 'firebrick': (0.7, 0.13, 0.13), 'royalblue': (0.25, 0.41, 0.88),
+                 'navyblue': (0, 0, 0.5), 'indigo': (0.29, 0, 0.51), 'violet': (0.93, 0.51, 0.93), 'tan': (0.82, 0.71, 0.55),
+                 'beige': (0.96, 0.96, 0.86), 'ivory': (1, 1, 0.94), 'khaki': (0.94, 0.9, 0.55), 'coral': (1, 0.5, 0.31),
+                 'salmon': (0.98, 0.5, 0.45), 'orchid': (0.85, 0.44, 0.84), 'plum': (0.87, 0.63, 0.87), 'sienna': (0.63, 0.32, 0.18)}
+_SVGPDF_INHERIT = ('fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray',
+                   'font-family', 'font-size', 'font-weight', 'font-style', 'fill-rule', 'fill-opacity',
+                   'stroke-opacity', 'visibility', 'xml:space', 'text-anchor')
+
+
+# WinAnsiEncoding, codes 32..255, by glyph name (the widths of an embedded font are given in this order)
+_SVGPDF_WINANSI = 'space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft backslash bracketright asciicircum underscore grave a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde .notdef Euro .notdef quotesinglbase florin quotedblbase ellipsis dagger daggerdbl circumflex perthousand Scaron guilsinglleft OE .notdef Zcaron .notdef .notdef quoteleft quoteright quotedblleft quotedblright bullet endash emdash tilde trademark scaron guilsinglright oe .notdef zcaron Ydieresis space exclamdown cent sterling currency yen brokenbar section dieresis copyright ordfeminine guillemotleft logicalnot hyphen registered macron degree plusminus twosuperior threesuperior acute mu paragraph periodcentered cedilla onesuperior ordmasculine guillemotright onequarter onehalf threequarters questiondown Agrave Aacute Acircumflex Atilde Adieresis Aring AE Ccedilla Egrave Eacute Ecircumflex Edieresis Igrave Iacute Icircumflex Idieresis Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply Oslash Ugrave Uacute Ucircumflex Udieresis Yacute Thorn germandbls agrave aacute acircumflex atilde adieresis aring ae ccedilla egrave eacute ecircumflex edieresis igrave iacute icircumflex idieresis eth ntilde ograve oacute ocircumflex otilde odieresis divide oslash ugrave uacute ucircumflex udieresis yacute thorn ydieresis'.split()
+
+# Where a font program for each standard font may be: URW base35 (fonts-urw-base35), its older gsfonts names, and
+# TeX Live's URW copies. The first found is embedded, with its AFM widths; with none, the font is named only and
+# the PDF reader draws it from its own copy (every reader has the standard 14).
+_SVGPDF_FONT_FILES = {
+    'Times-Roman': ('NimbusRoman-Regular', 'n021003l', 'utmr8a'), 'Times-Bold': ('NimbusRoman-Bold', 'n021004l', 'utmb8a'),
+    'Times-Italic': ('NimbusRoman-Italic', 'n021023l', 'utmri8a'), 'Times-BoldItalic': ('NimbusRoman-BoldItalic', 'n021024l', 'utmbi8a'),
+    'Helvetica': ('NimbusSans-Regular', 'n019003l', 'uhvr8a'), 'Helvetica-Bold': ('NimbusSans-Bold', 'n019004l', 'uhvb8a'),
+    'Helvetica-Oblique': ('NimbusSans-Italic', 'n019023l', 'uhvro8a'), 'Helvetica-BoldOblique': ('NimbusSans-BoldItalic', 'n019024l', 'uhvbo8a'),
+    'Courier': ('NimbusMonoPS-Regular', 'n022003l', 'ucrr8a'), 'Courier-Bold': ('NimbusMonoPS-Bold', 'n022004l', 'ucrb8a'),
+    'Courier-Oblique': ('NimbusMonoPS-Italic', 'n022023l', 'ucrro8a'), 'Courier-BoldOblique': ('NimbusMonoPS-BoldItalic', 'n022024l', 'ucrbo8a'),
+    'Symbol': ('StandardSymbolsPS', 's050000l', 'usyr'), 'ZapfDingbats': ('D050000L', 'd050000l', 'uzdr')}
+_SVGPDF_FONT_DIRS = [os.environ.get('MDLOUT_TYPE1_DIR', ''), '/usr/share/fonts/type1/urw-base35',
+                     os.path.expanduser('~/.local/share/fonts/urw-base35'), '/usr/share/fonts/type1/gsfonts',
+                     '/usr/share/fonts/X11/Type1', '/usr/share/texlive/texmf-dist/fonts/type1/urw',
+                     '/usr/share/texmf/fonts/type1/urw', '/usr/local/texlive/texmf-dist/fonts/type1/urw']
+
+
+def _svgpdf_find_font(base):
+    """(font program path, AFM path) for a standard font, or None"""
+    stems = _SVGPDF_FONT_FILES.get(base, ())
+    for d in _SVGPDF_FONT_DIRS:
+        if not d or not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):
+            fs = set(files)
+            for stem in stems:
+                for ext in ('.t1', '.pfb', '.pfa'):
+                    if stem + ext in fs:
+                        prog = os.path.join(root, stem + ext)
+                        for afm in (os.path.join(root, stem + '.afm'), os.path.join(root.replace('/type1/', '/afm/'), stem + '.afm')):
+                            if os.path.isfile(afm):
+                                return prog, afm
+            if root.count(os.sep) - d.count(os.sep) >= 2:
+                _dirs[:] = []
+    return None
+
+
+def _svgpdf_afm(path):
+    """an AFM file: its header values, widths by glyph name, widths by code"""
+    head, by_name, by_code = {}, {}, {}
+    with open(path, encoding='latin-1') as f:
+        for line in f:
+            if line.startswith('C ') or line.startswith('CH '):
+                parts = dict(p.strip().split(' ', 1) for p in line.split(';') if ' ' in p.strip())
+                try:
+                    w = float(parts.get('WX', '0').split()[0])
+                    code = int(parts.get('C', '-1').split()[0]) if line.startswith('C ') else -1
+                except ValueError:
+                    continue
+                n = parts.get('N', '').strip()
+                if n:
+                    by_name[n] = w
+                if code >= 0:
+                    by_code[code] = w
+            else:
+                k, _, v = line.strip().partition(' ')
+                if k and k not in head:
+                    head[k] = v
+    return head, by_name, by_code
+
+
+def _svgpdf_type1(path):
+    """a Type 1 font program (PFA or PFB) as (cleartext + binary + trailer bytes, Length1, Length2, Length3)"""
+    data = open(path, 'rb').read()
+    if data[:1] == b'\x80':
+        parts, pos = [], 0
+        while pos < len(data) and data[pos] == 0x80 and data[pos + 1] in (1, 2):
+            n = int.from_bytes(data[pos + 2:pos + 6], 'little')
+            parts.append((data[pos + 1], data[pos + 6:pos + 6 + n]))
+            pos += 6 + n
+        clear = b''.join(b for t, b in parts[:1])
+        binary = b''.join(b for t, b in parts if t == 2)
+        trailer = b''.join(b for t, b in parts[2:] if t == 1)
+        return clear + binary + trailer, len(clear), len(binary), len(trailer)
+    i = data.find(b'eexec')
+    if i < 0:
+        raise ValueError('no eexec')
+    l1 = i + 5
+    while l1 < len(data) and data[l1:l1 + 1] in (b'\r', b'\n', b' ', b'\t'):
+        l1 += 1
+    z = data.find(b'0' * 64, l1)
+    if z < 0:
+        z = len(data)
+    binary = data[l1:z]
+    if re.fullmatch(rb'[0-9A-Fa-f\s]+', binary[:256] or b'x'):          # hex eexec: as binary
+        binary = bytes.fromhex(re.sub(rb'\s', b'', binary).decode('ascii'))
+    return data[:l1] + binary + data[z:], l1, len(binary), len(data) - z
+
+
+def _svgpdf_table(s):
+    return {int(a, 16): int(b, 16) for a, b in (p.split(':') for p in s.split())}
+
+
+class _SvgPdf:
+    """One PDF from a list of SVG page documents (Lout's -G output, split by page)."""
+
+    def __init__(self):
+        self.objs = []          # bytes of each object, index + 1 = object number
+        self.fonts = {}         # base font name -> resource name
+        self.font_objs = {}
+        self.images = {}        # key -> (resource name, object number)
+        self.gstates = {}       # (ca, CA) -> resource name
+        self.pages = []
+        self.missing = 0
+        self.missing_chars = set()
+        self.embedded, self.unembedded = set(), set()
+        self.skipped = {}
+        self.symbol = _svgpdf_table(_SVGPDF_SYMBOL)
+        self.base_dir = '.'
+
+    # -- objects ---------------------------------------------------------
+    def obj(self, data):
+        self.objs.append(data if isinstance(data, bytes) else data.encode('latin-1'))
+        return len(self.objs)
+
+    def stream(self, head, data, compress=True):
+        if compress:
+            data = zlib.compress(data, 6)
+            head = head + ' /Filter /FlateDecode'
+        return self.obj(('<< %s /Length %d >>\nstream\n' % (head, len(data))).encode('latin-1') + data + b'\nendstream')
+
+    def font(self, base):
+        if base not in self.fonts:
+            name = 'F%d' % (len(self.fonts) + 1)
+            if base in ('Symbol', 'ZapfDingbats'):
+                enc = ''
+            else:
+                diffs = ' '.join('/' + n for _, n in _SVGPDF_TEXT_EXTRA)
+                enc = ' /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [16 %s] >>' % diffs
+            extra = self.embed(base)
+            self.font_objs[name] = self.obj('<< /Type /Font /Subtype /Type1 /BaseFont /%s%s%s >>' % (base, enc, extra))
+            self.fonts[base] = name
+        return self.fonts[base]
+
+    def embed(self, base):
+        """the font program of a standard font, when one is on this machine: /FirstChar ... /FontDescriptor"""
+        found = _svgpdf_find_font(base)
+        if not found:
+            self.unembedded.add(base)
+            return ''
+        try:
+            prog, l1, l2, l3 = _svgpdf_type1(found[0])
+            head, by_name, by_code = _svgpdf_afm(found[1])
+        except Exception:      # noqa: BLE001 -- an unreadable font file: named only, like no file
+            self.unembedded.add(base)
+            return ''
+        symbolic = base in ('Symbol', 'ZapfDingbats')
+        if symbolic:
+            widths = [by_code.get(c, 0) for c in range(32, 256)]
+        else:
+            names = list(_SVGPDF_WINANSI)
+            widths = [by_name.get(n, by_name.get('space', 250) if n == 'space' else 0) for n in names]
+            extra = [by_name.get(n, 0) for _, n in _SVGPDF_TEXT_EXTRA]
+        bbox = self.nums(head.get('FontBBox', '0 0 1000 1000'))
+        flags = (4 if symbolic else 32) | (1 if base.startswith('Courier') else 0) | (2 if base.startswith('Times') else 0) \
+            | (64 if ('Italic' in base or 'Oblique' in base) else 0)
+        ascent = self.num(head.get('Ascender')) or bbox[3]
+        descent = self.num(head.get('Descender')) or bbox[1]
+        ff = self.stream('/Length1 %d /Length2 %d /Length3 %d' % (l1, l2, l3), prog)
+        desc = self.obj('<< /Type /FontDescriptor /FontName /%s /Flags %d /FontBBox [%s] /ItalicAngle %s /Ascent %s /Descent %s '
+                        '/CapHeight %s /StemV %s /FontFile %d 0 R >>'
+                        % (base, flags, ' '.join('%g' % v for v in bbox), head.get('ItalicAngle', '0').split()[0] or '0',
+                           '%g' % ascent, '%g' % descent, '%g' % (self.num(head.get('CapHeight')) or bbox[3]),
+                           '%g' % (self.num(head.get('StdVW')) or 80), ff))
+        self.embedded.add(base)
+        if symbolic:
+            return ' /FirstChar 32 /LastChar 255 /Widths [%s] /FontDescriptor %d 0 R' % (' '.join('%g' % w for w in widths), desc)
+        first = 16
+        allw = extra + [0] * (32 - 16 - len(extra)) + widths
+        return ' /FirstChar %d /LastChar 255 /Widths [%s] /FontDescriptor %d 0 R' % (first, ' '.join('%g' % w for w in allw), desc)
+
+    def gstate(self, ca, CA):
+        key = (round(ca, 3), round(CA, 3))
+        if key not in self.gstates:
+            self.gstates[key] = ('GS%d' % (len(self.gstates) + 1), self.obj('<< /Type /ExtGState /ca %.3f /CA %.3f >>' % key))
+        return self.gstates[key][0]
+
+    # -- parsing helpers -------------------------------------------------
+    @staticmethod
+    def num(v, default=0.0):
+        if v is None:
+            return default
+        m = re.match(r'\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(pt|px|mm|cm|in|%)?', str(v))
+        if not m:
+            return default
+        n = float(m.group(1))
+        return n * {'mm': 72 / 25.4, 'cm': 72 / 2.54, 'in': 72.0}.get(m.group(2), 1.0)
+
+    @staticmethod
+    def nums(v):
+        return [float(x) for x in re.findall(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?', v or '')]
+
+    def colour(self, v, defs):
+        v = (v or '').strip()
+        if not v or v == 'none' or v == 'transparent':
+            return None
+        if v in ('currentColor', 'inherit'):
+            return (0.0, 0.0, 0.0)
+        if v.startswith('url('):
+            m = re.match(r'url\(\s*#([^)\s]+)\s*\)', v)
+            pat = defs.get(m.group(1)) if m else None
+            base = (0.0, 0.0, 0.0)
+            if pat is not None:
+                for e in pat.iter():
+                    c = e.get('fill') or e.get('stroke')
+                    if c and c not in ('none',) and not c.startswith('url('):
+                        base = self.colour(c, {}) or base
+                        break
+                    stop = e.get('stop-color')
+                    if stop:
+                        base = self.colour(stop, {}) or base
+                        break
+            return tuple(0.5 + 0.5 * x for x in base)    # a texture or gradient: a tint of its colour
+        if v.startswith('#'):
+            h = v[1:]
+            if len(h) == 3:
+                h = ''.join(c * 2 for c in h)
+            try:
+                return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+            except ValueError:
+                return (0.0, 0.0, 0.0)
+        m = re.match(r'rgba?\(([^)]*)\)', v)
+        if m:
+            parts = [p.strip() for p in m.group(1).split(',')]
+            out = []
+            for p in parts[:3]:
+                out.append(float(p[:-1]) / 100.0 if p.endswith('%') else float(p) / 255.0)
+            return tuple(max(0.0, min(1.0, x)) for x in out)
+        return _SVGPDF_NAMED.get(v.lower(), (0.0, 0.0, 0.0))
+
+    def transform(self, v):
+        """an SVG transform list as one PDF matrix"""
+        out = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        for name, args in re.findall(r'([a-zA-Z]+)\s*\(([^)]*)\)', v or ''):
+            a = self.nums(args)
+            m = None
+            if name == 'matrix' and len(a) == 6:
+                m = tuple(a)
+            elif name == 'translate' and a:
+                m = (1, 0, 0, 1, a[0], a[1] if len(a) > 1 else 0)
+            elif name == 'scale' and a:
+                m = (a[0], 0, 0, a[1] if len(a) > 1 else a[0], 0, 0)
+            elif name == 'rotate' and a:
+                t = math.radians(a[0])
+                c, s = math.cos(t), math.sin(t)
+                m = (c, s, -s, c, 0, 0)
+                if len(a) == 3:
+                    cx, cy = a[1], a[2]
+                    m = _svgpdf_mul(_svgpdf_mul((1, 0, 0, 1, cx, cy), m), (1, 0, 0, 1, -cx, -cy))
+            elif name == 'skewX' and a:
+                m = (1, 0, math.tan(math.radians(a[0])), 1, 0, 0)
+            elif name == 'skewY' and a:
+                m = (1, math.tan(math.radians(a[0])), 0, 1, 0, 0)
+            if m:
+                out = _svgpdf_mul(out, m)
+        return out
+
+    # -- path data -------------------------------------------------------
+    def path_ops(self, d):
+        toks = re.findall(r'[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?', d or '')
+        ops, i, cmd = [], 0, None
+        x = y = sx = sy = 0.0
+        lc = lq = None       # last control points, for S and T
+        def f(n):
+            return '%.3f' % n
+        while i < len(toks):
+            t = toks[i]
+            if re.match(r'[A-Za-z]', t):
+                cmd = t
+                i += 1
+                if cmd in 'Zz':
+                    ops.append('h')
+                    x, y = sx, sy
+                    lc = lq = None
+                    continue
+            if cmd is None:
+                break
+            rel = cmd.islower()
+            C = cmd.upper()
+            need = {'M': 2, 'L': 2, 'H': 1, 'V': 1, 'C': 6, 'S': 4, 'Q': 4, 'T': 2, 'A': 7}[C]
+            a = toks[i:i + need]
+            if len(a) < need or any(re.match(r'[A-Za-z]', q) for q in a):
+                break
+            a = [float(q) for q in a]
+            i += need
+            if C == 'M':
+                x, y = (x + a[0], y + a[1]) if rel else (a[0], a[1])
+                sx, sy = x, y
+                ops.append('%s %s m' % (f(x), f(y)))
+                cmd = 'l' if rel else 'L'
+                lc = lq = None
+            elif C in 'LHV':
+                if C == 'L':
+                    x, y = (x + a[0], y + a[1]) if rel else (a[0], a[1])
+                elif C == 'H':
+                    x = x + a[0] if rel else a[0]
+                else:
+                    y = y + a[0] if rel else a[0]
+                ops.append('%s %s l' % (f(x), f(y)))
+                lc = lq = None
+            elif C in 'CS':
+                if C == 'C':
+                    p = [a[0], a[1], a[2], a[3], a[4], a[5]]
+                    if rel:
+                        p = [p[0] + x, p[1] + y, p[2] + x, p[3] + y, p[4] + x, p[5] + y]
+                else:
+                    c1 = (2 * x - lc[0], 2 * y - lc[1]) if lc else (x, y)
+                    q = [a[0], a[1], a[2], a[3]]
+                    if rel:
+                        q = [q[0] + x, q[1] + y, q[2] + x, q[3] + y]
+                    p = [c1[0], c1[1]] + q
+                ops.append('%s %s %s %s %s %s c' % tuple(f(n) for n in p))
+                lc = (p[2], p[3])
+                x, y = p[4], p[5]
+                lq = None
+            elif C in 'QT':
+                if C == 'Q':
+                    q = [a[0], a[1], a[2], a[3]]
+                    if rel:
+                        q = [q[0] + x, q[1] + y, q[2] + x, q[3] + y]
+                else:
+                    c = (2 * x - lq[0], 2 * y - lq[1]) if lq else (x, y)
+                    e = (a[0] + x, a[1] + y) if rel else (a[0], a[1])
+                    q = [c[0], c[1], e[0], e[1]]
+                c1 = (x + 2 / 3 * (q[0] - x), y + 2 / 3 * (q[1] - y))
+                c2 = (q[2] + 2 / 3 * (q[0] - q[2]), q[3] + 2 / 3 * (q[1] - q[3]))
+                ops.append('%s %s %s %s %s %s c' % tuple(f(n) for n in (c1[0], c1[1], c2[0], c2[1], q[2], q[3])))
+                lq = (q[0], q[1])
+                x, y = q[2], q[3]
+                lc = None
+            else:   # A
+                ex, ey = (x + a[5], y + a[6]) if rel else (a[5], a[6])
+                for seg in _svgpdf_arc(x, y, a[0], a[1], a[2], int(a[3]), int(a[4]), ex, ey):
+                    ops.append('%s %s %s %s %s %s c' % tuple(f(n) for n in seg))
+                x, y = ex, ey
+                lc = lq = None
+        return ops
+
+    # -- drawing ---------------------------------------------------------
+    def style(self, e, parent):
+        st = dict(parent)
+        for k in _SVGPDF_INHERIT:
+            v = e.get(k)
+            if v is not None and v != 'inherit':
+                st[k] = v
+        sp = e.get('{http://www.w3.org/XML/1998/namespace}space')
+        if sp:
+            st['xml:space'] = sp
+        for decl in (e.get('style') or '').split(';'):
+            if ':' in decl:
+                k, v = decl.split(':', 1)
+                k, v = k.strip(), v.strip()
+                if k in _SVGPDF_INHERIT or k in ('opacity', 'display'):
+                    st[k] = v
+        return st
+
+    def paint(self, out, st, defs, closed_ops):
+        if not closed_ops:
+            return
+        fill = self.colour(st.get('fill', 'black'), defs)
+        stroke = self.colour(st.get('stroke', 'none'), defs)
+        if fill is None and stroke is None:
+            return
+        out.append('q')
+        fo = self.num(st.get('fill-opacity'), 1.0) * self.num(st.get('opacity'), 1.0)
+        so = self.num(st.get('stroke-opacity'), 1.0) * self.num(st.get('opacity'), 1.0)
+        if fo < 1 or so < 1:
+            out.append('/%s gs' % self.gstate(fo, so))
+        if fill is not None:
+            out.append('%.3f %.3f %.3f rg' % fill)
+        if stroke is not None:
+            out.append('%.3f %.3f %.3f RG' % stroke)
+            out.append('%.3f w' % self.num(st.get('stroke-width'), 1.0))
+            out.append('%d J' % {'butt': 0, 'round': 1, 'square': 2}.get(st.get('stroke-linecap', 'butt'), 0))
+            out.append('%d j' % {'miter': 0, 'round': 1, 'bevel': 2}.get(st.get('stroke-linejoin', 'miter'), 0))
+            dash = st.get('stroke-dasharray')
+            if dash and dash != 'none':
+                ds = self.nums(dash)
+                if ds and any(ds):
+                    out.append('[%s] 0 d' % ' '.join('%.3f' % n for n in ds))
+        out.extend(closed_ops)
+        evenodd = st.get('fill-rule') == 'evenodd'
+        if fill is not None and stroke is not None:
+            out.append('B*' if evenodd else 'B')
+        elif fill is not None:
+            out.append('f*' if evenodd else 'f')
+        else:
+            out.append('S')
+        out.append('Q')
+
+    def shape_ops(self, tag, e):
+        n = self.num
+        if tag == 'path':
+            return self.path_ops(e.get('d'))
+        if tag == 'rect':
+            x, y, w, h = n(e.get('x')), n(e.get('y')), n(e.get('width')), n(e.get('height'))
+            if w <= 0 or h <= 0:
+                return []
+            return ['%.3f %.3f %.3f %.3f re' % (x, y, w, h)]
+        if tag in ('circle', 'ellipse'):
+            cx, cy = n(e.get('cx')), n(e.get('cy'))
+            rx = n(e.get('r')) if tag == 'circle' else n(e.get('rx'))
+            ry = n(e.get('r')) if tag == 'circle' else n(e.get('ry'))
+            if rx <= 0 or ry <= 0:
+                return []
+            k = 0.5522847498
+            return ['%.3f %.3f m' % (cx + rx, cy),
+                    '%.3f %.3f %.3f %.3f %.3f %.3f c' % (cx + rx, cy + k * ry, cx + k * rx, cy + ry, cx, cy + ry),
+                    '%.3f %.3f %.3f %.3f %.3f %.3f c' % (cx - k * rx, cy + ry, cx - rx, cy + k * ry, cx - rx, cy),
+                    '%.3f %.3f %.3f %.3f %.3f %.3f c' % (cx - rx, cy - k * ry, cx - k * rx, cy - ry, cx, cy - ry),
+                    '%.3f %.3f %.3f %.3f %.3f %.3f c' % (cx + k * rx, cy - ry, cx + rx, cy - k * ry, cx + rx, cy), 'h']
+        if tag == 'line':
+            return ['%.3f %.3f m' % (n(e.get('x1')), n(e.get('y1'))), '%.3f %.3f l' % (n(e.get('x2')), n(e.get('y2')))]
+        if tag in ('polyline', 'polygon'):
+            p = self.nums(e.get('points'))
+            if len(p) < 4:
+                return []
+            ops = ['%.3f %.3f m' % (p[0], p[1])] + ['%.3f %.3f l' % (p[i], p[i + 1]) for i in range(2, len(p) - 1, 2)]
+            return ops + (['h'] if tag == 'polygon' else [])
+        return []
+
+    def pdf_font(self, st):
+        fam = (st.get('font-family') or 'Times').split(',')[0].strip().strip('\'"').lower()
+        w = (st.get('font-weight') or 'normal').strip().lower()
+        bold = w in ('bold', 'bolder') or (w.isdigit() and int(w) >= 600)
+        it = (st.get('font-style') or 'normal').strip().lower() in ('italic', 'oblique')
+        if 'symbol' in fam:
+            return 'Symbol'
+        if 'dingbat' in fam:
+            return 'ZapfDingbats'
+        if 'courier' in fam or 'mono' in fam:
+            base, style = 'Courier', ('Bold' if bold else '') + ('Oblique' if it else '')
+        elif any(k in fam for k in ('helvetica', 'arial', 'sans', 'avantgarde', 'optima', 'gill', 'verdana', 'futura')):
+            base, style = 'Helvetica', ('Bold' if bold else '') + ('Oblique' if it else '')
+        else:
+            base, style = 'Times', ('Bold' if bold else '') + ('Italic' if it else '')
+            if not style:
+                style = 'Roman'
+        return base + ('-' + style if style else '')
+
+    def encode_runs(self, text, base):
+        """split text into (font, bytes) runs: the text font where it has the glyph, else Symbol, else ZapfDingbats"""
+        runs = []
+        # ligatures the standard fonts lack, as their letters (fi and fl they have)
+        text = text.replace('\ufb00', 'ff').replace('\ufb03', 'ffi').replace('\ufb04', 'ffl').replace('\ufb05', 'st').replace('\ufb06', 'st')
+        for ch in text:
+            u = ord(ch)
+            if base in ('Symbol', 'ZapfDingbats'):
+                table = self.symbol if base == 'Symbol' else _SVGPDF_DINGBATS
+                fnt, b = (base, table[u]) if u in table else (None, None)
+            else:
+                fnt, b = None, None
+                if u in _SVGPDF_EXTRA_CODE:
+                    fnt, b = base, _SVGPDF_EXTRA_CODE[u]
+                else:
+                    try:
+                        bb = ch.encode('cp1252')
+                        if bb[0] >= 32:
+                            fnt, b = base, bb[0]
+                    except UnicodeEncodeError:
+                        pass
+            if fnt is None:
+                if u in self.symbol:
+                    fnt, b = 'Symbol', self.symbol[u]
+                elif u in _SVGPDF_DINGBATS:
+                    fnt, b = 'ZapfDingbats', _SVGPDF_DINGBATS[u]
+                else:
+                    self.missing += 1
+                    self.missing_chars.add(ch)
+                    fnt, b = base if base not in ('Symbol', 'ZapfDingbats') else 'Times-Roman', 63
+            if runs and runs[-1][0] == fnt:
+                runs[-1][1].append(b)
+            else:
+                runs.append((fnt, bytearray([b])))
+        return runs
+
+    @staticmethod
+    def pdfstr(b):
+        return '(' + bytes(b).decode('latin-1').replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)').replace('\r', '\\r') + ')'
+
+    def text(self, out, e, st, defs, ids):
+        """a <text>: its own text and its tspans, placed by x/y, dx/dy; no glyph widths are needed"""
+        items = []     # (kind, value): ('abs', (x, y)), ('dx', n), ('dy', n), ('str', text, style)
+        def walk(node, nst, first):
+            xs, ys = self.nums(node.get('x')), self.nums(node.get('y'))
+            if xs or ys:
+                items.append(('abs', (xs[0] if xs else None, ys[0] if ys else None)))
+            dxs, dys = self.nums(node.get('dx')), self.nums(node.get('dy'))
+            txt = node.text or ''
+            if node.tag.endswith('textPath'):
+                ref = node.get('href') or node.get('{http://www.w3.org/1999/xlink}href') or ''
+                p = ids.get(ref.lstrip('#'))
+                if p is not None:
+                    m = re.search(r'[Mm]\s*([-+\d.eE]+)[\s,]+([-+\d.eE]+)', p.get('d') or '')
+                    if m:
+                        items.append(('abs', (float(m.group(1)), float(m.group(2)))))
+            if dys:
+                items.append(('dy', dys[0]))
+            if len(dxs) > 1 and txt:
+                for k, ch in enumerate(txt):
+                    if k < len(dxs) and dxs[k]:
+                        items.append(('dx', dxs[k]))
+                    items.append(('str', ch, nst))
+            else:
+                if dxs and dxs[0]:
+                    items.append(('dx', dxs[0]))
+                if txt:
+                    items.append(('str', txt, nst))
+            for c in node:
+                tag = c.tag.split('}')[-1]
+                if tag in ('tspan', 'textPath', 'a'):
+                    walk(c, self.style(c, nst), False)
+                if c.tail:
+                    items.append(('str', c.tail, nst))
+        walk(e, st, True)
+        fill = self.colour(st.get('fill', 'black'), defs)
+        if fill is None:
+            return
+        out.append('BT')
+        cur_font, cur_size, cur_fill, rise = None, None, None, 0.0
+        x0 = y0 = 0.0
+        tj = []
+        def flush():
+            if tj:
+                out.append('[%s] TJ' % ' '.join(tj))
+                del tj[:]
+        out.append('1 0 0 -1 0 0 Tm')
+        for it in items:
+            if it[0] == 'abs':
+                flush()
+                x0 = it[1][0] if it[1][0] is not None else x0
+                y0 = it[1][1] if it[1][1] is not None else y0
+                out.append('1 0 0 -1 %.3f %.3f Tm' % (x0, y0))
+            elif it[0] == 'dx':
+                size = cur_size or self.num(st.get('font-size'), 12.0)
+                tj.append('%.2f' % (-it[1] * 1000.0 / size))
+            elif it[0] == 'dy':
+                flush()
+                rise -= it[1]
+                out.append('%.3f Ts' % rise)
+            else:
+                s = it[1]
+                nst = it[2]
+                if nst.get('xml:space') != 'preserve':
+                    s = re.sub(r'[\r\n]', '', s).replace('\t', ' ')
+                    s = re.sub(r' {2,}', ' ', s)
+                if not s:
+                    continue
+                size = self.num(nst.get('font-size'), 12.0)
+                col = self.colour(nst.get('fill', 'black'), defs) or fill
+                if col != cur_fill:
+                    flush()
+                    out.append('%.3f %.3f %.3f rg' % col)
+                    cur_fill = col
+                for fnt, b in self.encode_runs(s, self.pdf_font(nst)):
+                    if (fnt, size) != (cur_font, cur_size):
+                        flush()
+                        out.append('/%s %.3f Tf' % (self.font(fnt), size))
+                        cur_font, cur_size = fnt, size
+                    tj.append(self.pdfstr(b))
+        flush()
+        out.append('ET')
+
+    def image(self, out, e):
+        href = e.get('href') or e.get('{http://www.w3.org/1999/xlink}href') or ''
+        x, y, w, h = (self.num(e.get(k)) for k in ('x', 'y', 'width', 'height'))
+        if w <= 0 or h <= 0 or not href:
+            return
+        if href not in self.images:
+            try:
+                data = _svgpdf_load(href, self.base_dir)
+                obj = self.image_obj(data)
+            except Exception as ex:   # an image that cannot be read is left out, and said
+                self.skipped['image (%s)' % ex.__class__.__name__] = self.skipped.get('image (%s)' % ex.__class__.__name__, 0) + 1
+                obj = None
+            self.images[href] = ('Im%d' % (len(self.images) + 1), obj)
+        name, obj = self.images[href]
+        if obj is None:
+            return
+        out.append('q %.3f 0 0 %.3f %.3f %.3f cm /%s Do Q' % (w, -h, x, y + h, name))
+
+    def image_obj(self, data):
+        if data[:2] == b'\xff\xd8':
+            i, w, h, comps = 2, 0, 0, 3
+            while i < len(data) - 9:
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = data[i + 1]
+                seglen = int.from_bytes(data[i + 2:i + 4], 'big')
+                if marker in (0xC0, 0xC1, 0xC2):
+                    h = int.from_bytes(data[i + 5:i + 7], 'big')
+                    w = int.from_bytes(data[i + 7:i + 9], 'big')
+                    comps = data[i + 9]
+                    break
+                i += 2 + seglen
+            cs = {1: '/DeviceGray', 3: '/DeviceRGB', 4: '/DeviceCMYK'}.get(comps, '/DeviceRGB')
+            return self.stream('/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s /BitsPerComponent 8 /Filter /DCTDecode'
+                               % (w, h, cs), data, compress=False)
+        if data[:8] == b'\x89PNG\r\n\x1a\n':
+            w, h, depth, ctype, rows, plte = _svgpdf_png(data)
+            ncol = {0: 1, 2: 3, 3: 1, 4: 1, 6: 3}[ctype]
+            smask = ''
+            if ctype in (4, 6):
+                colour, alpha = bytearray(), bytearray()
+                step = ncol + 1
+                for r in rows:
+                    for k in range(0, len(r), step):
+                        colour += r[k:k + ncol]
+                        alpha.append(r[k + ncol])
+                sm = self.stream('/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8' % (w, h), bytes(alpha))
+                smask = ' /SMask %d 0 R' % sm
+                raw = bytes(colour)
+            else:
+                raw = b''.join(rows)
+            if ctype == 3:
+                cs = '[/Indexed /DeviceRGB %d <%s>]' % (len(plte) // 3 - 1, plte.hex())
+            else:
+                cs = '/DeviceGray' if ncol == 1 else '/DeviceRGB'
+            return self.stream('/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s /BitsPerComponent %d%s'
+                               % (w, h, cs, depth if ctype == 3 else 8, smask), raw)
+        raise ValueError('not a JPEG or PNG')
+
+    def draw(self, out, e, st, defs, ids, flip=False):
+        tag = e.tag.split('}')[-1]
+        if tag in ('defs', 'pattern', 'clipPath', 'mask', 'style', 'title', 'desc', 'metadata', 'linearGradient',
+                   'radialGradient', 'symbol', 'marker', 'script'):
+            return
+        if e.get('display') == 'none':
+            return
+        st = self.style(e, st)
+        if st.get('display') == 'none' or st.get('visibility') == 'hidden':
+            return
+        tr = e.get('transform')
+        if tag == 'svg' and e is not self.root and not getattr(self, 'draw_raw_svg', False):
+            # an SVG passed through (```svg): the PostScript route leaves it out too, and Lout kept no room for it
+            self.skipped['raw SVG block'] = self.skipped.get('raw SVG block', 0) + 1
+            return
+        if tag == 'svg' and e is not self.root:
+            m = self.transform('translate(%s,%s)' % (self.num(e.get('x')), self.num(e.get('y'))))
+            vb = self.nums(e.get('viewBox'))
+            if len(vb) == 4 and vb[2] > 0 and vb[3] > 0:
+                w, h = self.num(e.get('width'), vb[2]), self.num(e.get('height'), vb[3])
+                m = _svgpdf_mul(m, (w / vb[2], 0, 0, h / vb[3], -vb[0] * w / vb[2], -vb[1] * h / vb[3]))
+            if flip:
+                # an SVG passed through inside Lout's y-up page frame: drawn upright in the box Lout made for it
+                m = _svgpdf_mul((1, 0, 0, -1, 0, self.num(e.get('height'), vb[3] if len(vb) == 4 else 0)), m)
+            out.append('q %s cm' % ' '.join('%.6f' % v for v in m))
+            for c in e:
+                self.draw(out, c, st, defs, ids, False)
+            out.append('Q')
+            return
+        pushed = False
+        if tr:
+            tm = self.transform(tr)
+            out.append('q %s cm' % ' '.join('%.6f' % v for v in tm))
+            pushed = True
+            if tm[0] * tm[3] - tm[1] * tm[2] < 0:
+                flip = not flip
+        if tag in ('g', 'a', 'switch') or (tag == 'svg' and e is self.root):
+            for c in e:
+                self.draw(out, c, st, defs, ids, flip)
+        elif tag == 'text':
+            self.text(out, e, st, defs, ids)
+        elif tag == 'image':
+            self.image(out, e)
+        elif tag == 'use':
+            ref = (e.get('href') or e.get('{http://www.w3.org/1999/xlink}href') or '').lstrip('#')
+            target = ids.get(ref)
+            if target is not None:
+                out.append('q 1 0 0 1 %.3f %.3f cm' % (self.num(e.get('x')), self.num(e.get('y'))))
+                if target.tag.split('}')[-1] == 'symbol':
+                    for c in target:
+                        self.draw(out, c, st, defs, ids)
+                else:
+                    self.draw(out, target, st, defs, ids)
+                out.append('Q')
+        elif tag in ('path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon'):
+            ops = self.shape_ops(tag, e)
+            if tag in ('line', 'polyline'):
+                st = dict(st, fill='none') if tag == 'line' else st
+            self.paint(out, st, defs, ops)
+        else:
+            self.skipped[tag] = self.skipped.get(tag, 0) + 1
+        if pushed:
+            out.append('Q')
+
+    def page(self, svg_text):
+        svg_text = re.sub(r'&nbsp;', '&#160;', svg_text)
+        root = ET.fromstring(svg_text)
+        self.root = root
+        ids, defs = {}, {}
+        for el in root.iter():
+            i = el.get('id')
+            if i:
+                ids[i] = el
+                if el.tag.split('}')[-1] in ('pattern', 'linearGradient', 'radialGradient'):
+                    defs[i] = el
+        vb = self.nums(root.get('viewBox'))
+        W = self.num(root.get('width'), vb[2] if len(vb) == 4 else 612.0)
+        H = self.num(root.get('height'), vb[3] if len(vb) == 4 else 792.0)
+        if len(vb) != 4 or vb[2] <= 0 or vb[3] <= 0:
+            vb = [0.0, 0.0, W, H]
+        sx, sy = W / vb[2], H / vb[3]
+        out = ['%.6f 0 0 %.6f %.6f %.6f cm' % (sx, -sy, -vb[0] * sx, H + vb[1] * sy)]
+        self.draw(out, root, {'fill': 'black'}, defs, ids)
+        content = self.stream('', '\n'.join(out).encode('latin-1'))
+        self.pages.append((W, H, content))
+
+    def write(self, path):
+        res = '<< /Font << %s >> /XObject << %s >> /ExtGState << %s >> >>' % (
+            ' '.join('/%s %d 0 R' % (n, o) for n, o in self.font_objs.items()),
+            ' '.join('/%s %d 0 R' % (n, o) for n, o in self.images.values() if o),
+            ' '.join('/%s %d 0 R' % (n, o) for n, o in self.gstates.values()))
+        pages_num = len(self.objs) + 1
+        self.obj('')    # placeholder for the page tree
+        kids = []
+        for W, H, content in self.pages:
+            kids.append(self.obj('<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.3f %.3f] /Resources %s /Contents %d 0 R >>'
+                                 % (pages_num, W, H, res, content)))
+        self.objs[pages_num - 1] = ('<< /Type /Pages /Kids [%s] /Count %d >>' % (' '.join('%d 0 R' % k for k in kids), len(kids))).encode('latin-1')
+        cat = self.obj('<< /Type /Catalog /Pages %d 0 R >>' % pages_num)
+        info = self.obj('<< /Producer (mdlout: Lout SVG pages, no Ghostscript) >>')
+        buf = bytearray(b'%PDF-1.4\n%\xe2\xe3\xcf\xd3\n')
+        offs = []
+        for i, data in enumerate(self.objs, 1):
+            offs.append(len(buf))
+            buf += ('%d 0 obj\n' % i).encode() + data + b'\nendobj\n'
+        xref = len(buf)
+        buf += ('xref\n0 %d\n0000000000 65535 f \n' % (len(self.objs) + 1)).encode()
+        for o in offs:
+            buf += ('%010d 00000 n \n' % o).encode()
+        buf += ('trailer\n<< /Size %d /Root %d 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(self.objs) + 1, cat, info, xref)).encode()
+        with open(path, 'wb') as f:
+            f.write(buf)
+
+
+def _svgpdf_mul(m1, m2):
+    """m1 then... as PDF does it: the matrix of applying m2 first, then m1"""
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (a1 * a2 + c1 * b2, b1 * a2 + d1 * b2, a1 * c2 + c1 * d2, b1 * c2 + d1 * d2,
+            a1 * e2 + c1 * f2 + e1, b1 * e2 + d1 * f2 + f1)
+
+
+def _svgpdf_arc(x1, y1, rx, ry, phi, large, sweep, x2, y2):
+    """an SVG elliptical arc as cubic Bezier segments (the endpoint-to-centre conversion of the SVG spec)"""
+    if (x1, y1) == (x2, y2):
+        return []
+    rx, ry = abs(rx), abs(ry)
+    if rx == 0 or ry == 0:
+        return [(x1, y1, x2, y2, x2, y2)]
+    p = math.radians(phi)
+    cp, sp = math.cos(p), math.sin(p)
+    dx, dy = (x1 - x2) / 2, (y1 - y2) / 2
+    x1p, y1p = cp * dx + sp * dy, -sp * dx + cp * dy
+    lam = (x1p / rx) ** 2 + (y1p / ry) ** 2
+    if lam > 1:
+        rx, ry = rx * math.sqrt(lam), ry * math.sqrt(lam)
+    num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
+    den = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+    co = math.sqrt(max(0.0, num / den)) if den else 0.0
+    if large == sweep:
+        co = -co
+    cxp, cyp = co * rx * y1p / ry, -co * ry * x1p / rx
+    cx, cy = cp * cxp - sp * cyp + (x1 + x2) / 2, sp * cxp + cp * cyp + (y1 + y2) / 2
+    def ang(ux, uy, vx, vy):
+        a = math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+        return a
+    t1 = ang(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry)
+    dt = ang((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
+    if not sweep and dt > 0:
+        dt -= 2 * math.pi
+    elif sweep and dt < 0:
+        dt += 2 * math.pi
+    n = max(1, int(math.ceil(abs(dt) / (math.pi / 2) - 1e-9)))
+    d = dt / n
+    k = 4 / 3 * math.tan(d / 4)
+    segs = []
+    t = t1
+    for _ in range(n):
+        c1, s1, c2, s2 = math.cos(t), math.sin(t), math.cos(t + d), math.sin(t + d)
+        pts = [(c1 - k * s1, s1 + k * c1), (c2 + k * s2, s2 - k * c2), (c2, s2)]
+        seg = []
+        for ux, uy in pts:
+            ux, uy = ux * rx, uy * ry
+            seg += [cp * ux - sp * uy + cx, sp * ux + cp * uy + cy]
+        segs.append(tuple(seg))
+        t += d
+    return segs
+
+
+def _svgpdf_load(href, base_dir):
+    if href.startswith('data:'):
+        head, _, body = href.partition(',')
+        return base64.b64decode(body) if ';base64' in head else urllib.parse.unquote_to_bytes(body)
+    path = href[7:] if href.startswith('file://') else href
+    if not os.path.isabs(path):
+        path = os.path.join(base_dir, path)
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def _svgpdf_png(data):
+    """a PNG's size, depth, colour type, its rows unfiltered, and its palette"""
+    pos, idat, plte = 8, bytearray(), b''
+    w = h = depth = ctype = interlace = 0
+    while pos < len(data):
+        n = int.from_bytes(data[pos:pos + 4], 'big')
+        kind = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + n]
+        if kind == b'IHDR':
+            w, h = int.from_bytes(body[0:4], 'big'), int.from_bytes(body[4:8], 'big')
+            depth, ctype, interlace = body[8], body[9], body[12]
+        elif kind == b'PLTE':
+            plte = body
+        elif kind == b'IDAT':
+            idat += body
+        pos += 12 + n
+    if interlace:
+        raise ValueError('interlaced PNG')
+    if ctype != 3 and depth != 8:
+        raise ValueError('PNG depth %d' % depth)
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype] if ctype != 3 else 1
+    stride = (w * depth + 7) // 8 if ctype == 3 else w * bpp
+    raw = zlib.decompress(bytes(idat))
+    rows, prev = [], bytearray(stride)
+    for r in range(h):
+        ft = raw[r * (stride + 1)]
+        line = bytearray(raw[r * (stride + 1) + 1:(r + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if ft == 1:
+                line[i] = (line[i] + a) & 255
+            elif ft == 2:
+                line[i] = (line[i] + b) & 255
+            elif ft == 3:
+                line[i] = (line[i] + ((a + b) >> 1)) & 255
+            elif ft == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(bytes(line))
+        prev = line
+    return w, h, depth, ctype, rows, plte
+
+
+def _svg_pages_to_pdf(svg_text: str, pdf_file: str, base_dir: str = '.') -> str:
+    """Lout's SVG pages (one <svg class="lout-page"> each) as one PDF; returns a note of what was left out"""
+    global _SVGPDF_DINGBATS
+    if _SVGPDF_DINGBATS is None:
+        # ZapfDingbats: a1..a191 are U+2701.. by the Adobe glyph list; the codes are the font's own (Ding.LCM)
+        _SVGPDF_DINGBATS = {0x20: 0x20}
+        _SVGPDF_DINGBATS.update(_svgpdf_table(_SVGPDF_DINGBATS_TABLE))
+    starts = [m.start() for m in re.finditer(r'<svg\b[^>]*\bclass="lout-page"', svg_text)]
+    if not starts:
+        starts = [svg_text.find('<svg')]
+    doc = _SvgPdf()
+    doc.base_dir = base_dir
+    for k, s in enumerate(starts):
+        end = starts[k + 1] if k + 1 < len(starts) else len(svg_text)
+        chunk = svg_text[s:end]
+        chunk = chunk[:chunk.rfind('</svg>') + 6]
+        # HTML inside the SVG (KaTeX maths, music, <foreignObject>) is for a browser: left out here, and counted
+        n_fo = len(re.findall(r'<foreignObject\b', chunk))
+        if n_fo:
+            chunk = re.sub(r'<foreignObject\b.*?</foreignObject>', '', chunk, flags=re.S)
+            doc.skipped['maths or HTML object'] = doc.skipped.get('maths or HTML object', 0) + n_fo
+        doc.page(chunk)
+    doc.write(pdf_file)
+    notes = []
+    if doc.missing:
+        notes.append('%d character(s) with no glyph in the standard fonts printed as ? (%s)'
+                     % (doc.missing, ' '.join('U+%04X' % ord(c) for c in sorted(doc.missing_chars))))
+    if doc.unembedded:
+        notes.append('not embedded (no font file found; the reader draws its own copy): %s' % ', '.join(sorted(doc.unembedded)))
+    for k, v in sorted(doc.skipped.items()):
+        notes.append('%d %s left out' % (v, k))
+    return '; '.join(notes)
+
+
 def _run_ps2pdf(ps_file: str, pdf_file: str,
                 page_size: str | None = None,
                 orientation: str | None = None) -> None:
@@ -3945,11 +4873,22 @@ def _build_once(args) -> str | None:
                 orientation=str(frontmatter.get('orientation') or 'Portrait'),
             )
         else:
-            # no Ghostscript: Lout's own PDF back end makes the PDF from the same source (base-14 fonts;
-            # an included EPS picture is left out), so a machine without Ghostscript still gets a PDF
-            print('ps2pdf not found: PDF made by Lout\'s own PDF back end (install Ghostscript for the full one)',
-                  file=sys.stderr)
-            _run_lout(lout_bin, lout_flags + ['-PDF'], lt_file, pdf_file)
+            # no Ghostscript: the same source through Lout's SVG back end (lout -G), and those pages drawn as
+            # PDF here, in Python (_svg_pages_to_pdf: the standard PDF fonts, so nothing to embed or install).
+            # Should that fail, Lout's own PDF back end (plainer: no drawings) so there is still a PDF.
+            svg_pages = os.path.join(tmpdir, f'{input_stem}.pages.svg')
+            try:
+                _run_lout(lout_bin, lout_flags + ['-G'], lt_file, svg_pages, env=lout_env)
+                with open(svg_pages, encoding='utf-8') as f:
+                    svg_text = f.read()
+                base = str(Path(args.input).resolve().parent) if args.input != '-' else os.getcwd()
+                note = _svg_pages_to_pdf(svg_text, pdf_file, base_dir=base)
+                print('ps2pdf not found: PDF drawn from Lout\'s SVG pages (standard PDF fonts; links not active)'
+                      + (': ' + note if note else ''), file=sys.stderr)
+            except (Exception, SystemExit) as ex:   # noqa: BLE001 -- any failure: the plainer PDF instead
+                print(f'ps2pdf not found, and the SVG route failed ({ex.__class__.__name__}: {ex}): '
+                      'PDF made by Lout\'s own PDF back end (plainer: no drawings)', file=sys.stderr)
+                _run_lout(lout_bin, lout_flags + ['-PDF'], lt_file, pdf_file)
 
         out = args.output or f'{input_stem}.pdf'
         shutil.copy2(pdf_file, out)
