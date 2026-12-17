@@ -2410,6 +2410,13 @@ def _mm_inline(t: str) -> str:
 
 # --- shapes ----------------------------------------------------------------------------------------------------
 
+def _mm_arc(cx: float, cy: float, r: float, a0: float, a1: float, step: float = 15.0) -> list:
+    """points along a circle's arc from angle a0 to a1 (degrees, anticlockwise, y upwards)"""
+    n = max(1, int(_mmath.ceil(abs(a1 - a0) / step)))
+    return [(cx + r * _mmath.cos(_mmath.radians(a0 + (a1 - a0) * k / n)),
+             cy + r * _mmath.sin(_mmath.radians(a0 + (a1 - a0) * k / n))) for k in range(n + 1)]
+
+
 def _mm_shape_size(shape: str, tw: float, th: float) -> tuple:
     """a node's (width, height) in cm round text tw by th"""
     if shape in ('circle', 'dcircle'):
@@ -2492,6 +2499,12 @@ def _mm_clip(p_out: tuple, c_in: tuple, shape: str, cx: float, cy: float, w: flo
         else:
             lo = mid
     return (p_out[0] + (c_in[0] - p_out[0]) * hi, p_out[1] + (c_in[1] - p_out[1]) * hi)
+
+
+def _mm_ow(width: float) -> str:
+    """a node outline's width as Lout: PostScript strokes it twice as wide and clips it to the inside, the SVG
+    route (no Ghostscript) strokes it as given, centred: half as much there, so both print the same"""
+    return '@BackEnd @Case { SVG @Yield { %.4fc } else @Yield { %.4fc } }' % (width / 2, width)
 
 
 class _MMCanvas:
@@ -2614,7 +2627,7 @@ class _MMCanvas:
 
     @staticmethod
     def _shape_lout(P, kind, cx, cy, w, h, fill, stroke, width, dash, radius):
-        opts = 'margin { 0c } outlinewidth { %.3fc } outlinecolour { %s }' % (width, stroke or _MM_NODE_LINE)
+        opts = 'margin { 0c } outlinewidth { %s } outlinecolour { %s }' % (_mm_ow(width), stroke or _MM_NODE_LINE)
         opts += ' paint { %s }' % fill if fill else ''
         if dash:
             opts += ' outlinestyle { dashed } outlinedashlength { 0.12c }'
@@ -2631,7 +2644,7 @@ class _MMCanvas:
             out = ['@Circle translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } %s {}' % (P(cx, cy), w, w, opts)]
             if kind == 'dcircle':
                 out.append('@Circle translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } margin { 0c } '
-                           'outlinewidth { %.3fc } outlinecolour { %s } {}' % (P(cx, cy), w - 0.24, w - 0.24, width,
+                           'outlinewidth { %s } outlinecolour { %s } {}' % (P(cx, cy), w - 0.24, w - 0.24, _mm_ow(width),
                                                                                 stroke or _MM_NODE_LINE))
             if kind == 'stopcircle':
                 out.append('@Circle translate { CTR to %s } hsize { %.3fc } vsize { %.3fc } margin { 0c } '
@@ -2645,11 +2658,13 @@ class _MMCanvas:
             pts = radius
         elif kind in ('round', 'state', 'frame'):
             r = min(radius, h / 2, w / 2)
-            pts = [(r, 0), (w - r, 0), '[%.3fc %.3fc]' % (w - r, r), (w, r), (w, h - r), '[%.3fc %.3fc]' % (w - r, h - r),
-                   (w - r, h), (r, h), '[%.3fc %.3fc]' % (r, h - r), (0, h - r), (0, r), '[%.3fc %.3fc]' % (r, r), (r, 0)]
+            pts = (_mm_arc(w - r, r, r, -90, 0) + _mm_arc(w - r, h - r, r, 0, 90) + _mm_arc(r, h - r, r, 90, 180)
+                   + _mm_arc(r, r, r, 180, 270))
+            pts.append(pts[0])
         elif kind == 'stadium':
             r = h / 2
-            pts = [(r, 0), (w - r, 0), '[%.3fc %.3fc]' % (w - r, r), (w - r, h), (r, h), '[%.3fc %.3fc]' % (r, r), (r, 0)]
+            pts = _mm_arc(w - r, r, r, -90, 90) + _mm_arc(r, r, r, 90, 270)
+            pts.append(pts[0])
         elif kind == 'hexagon':
             i = h * 0.3
             pts = [(i, 0), (w - i, 0), (w, h / 2), (w - i, h), (i, h), (0, h / 2), (i, 0)]
@@ -2673,7 +2688,9 @@ class _MMCanvas:
             pts = [(0, 0), (w, 0), (w, h - f), (w - f, h), (0, h), (0, 0)]
         else:
             pts = [(0, 0), (w, 0), (w, h), (0, h), (0, 0)]
-        outline = ' '.join(p if isinstance(p, str) else '%.3fc %.3fc' % p for p in pts)
+        # (arcs as short lines: the SVG route draws a run of arcs in one outline wrongly; eight points a line)
+        words = [p if isinstance(p, str) else '%.3fc %.3fc' % p for p in pts]
+        outline = '\n'.join(' '.join(words[i:i + 8]) for i in range(0, len(words), 8))
         # (a node with an outline of its own has no CTR tag; its translate point {0 0} is taken at its centre)
         out = ['@Node translate { {0 0} to %s } hsize { %.3fc } vsize { %.3fc } outline { %s } %s {}' % (P(cx, cy), w, h, outline, opts)]
         if kind == 'cyl':                             # the front of the top
@@ -4142,14 +4159,7 @@ def _mm_pie(src: str):
         if len(data) == 1:
             cv.shape('circle', cx, cy, 2 * R, 2 * R, _mm_colour(col), 'rgb 1 1 1', 0.03, z=1)
         else:
-            steps = max(1, int(_mmath.ceil(sweep / 90)))
-            pts = [(R, R)]
-            for k in range(steps + 1):
-                t = _mmath.radians(a0 + (a1 - a0) * k / steps)
-                if k:
-                    pts.append('[%.3fc %.3fc]' % (R, R))
-                pts.append((R + R * _mmath.cos(t), R + R * _mmath.sin(t)))
-            pts.append((R, R))
+            pts = [(R, R)] + _mm_arc(R, R, R, a0, a1, 2.0) + [(R, R)]
             cv.items.append((1, len(cv.items), 'shape', ('pie', cx, cy, 2 * R, 2 * R, _mm_colour(col), 'rgb 1 1 1',
                                                           0.03, False, pts)))
         mid = _mmath.radians((a0 + a1) / 2)
