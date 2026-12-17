@@ -2516,9 +2516,9 @@ class _MMCanvas:
     def shape(self, kind, cx, cy, w, h, fill=None, stroke=None, width=0.026, dash=False, z=2, radius=0.16):
         self.items.append((z, len(self.items), 'shape', (kind, cx, cy, w, h, fill, stroke, width, dash, radius)))
 
-    def text(self, cx, cy, lines, pt, bold=False, colour=None, bg=None, align='c', z=5):
+    def text(self, cx, cy, lines, pt, bold=False, colour=None, bg=None, align='c', z=5, angle=0):
         tw, th = _mm_text_size(lines, pt, bold)
-        self.items.append((z, len(self.items), 'text', (cx, cy, lines, pt, bold, colour, bg, align, tw, th)))
+        self.items.append((z, len(self.items), 'text', (cx, cy, lines, pt, bold, colour, bg, align, tw, th, angle)))
         return tw, th
 
     def line(self, pts, head=None, tail=None, dash=None, width=0.026, colour=None, z=1, arrow=(0.24, 0.17)):
@@ -2554,7 +2554,13 @@ class _MMCanvas:
             elif kind == 'text':
                 cx, cy, tw, th, bg = a[0], a[1], a[8], a[9], a[6]
                 m = 0.06 if bg else 0
-                x0 = cx - tw / 2 if a[7] == 'c' else cx if a[7] == 'l' else cx - tw
+                if a[10]:                              # turned: its box round the turned text, centred
+                    t = _mmath.radians(a[10])
+                    tw, th = (abs(tw * _mmath.cos(t)) + abs(th * _mmath.sin(t)),
+                              abs(tw * _mmath.sin(t)) + abs(th * _mmath.cos(t)))
+                    x0 = cx - tw / 2
+                else:
+                    x0 = cx - tw / 2 if a[7] == 'c' else cx if a[7] == 'l' else cx - tw
                 xs += [x0 - m, x0 + tw + m]
                 ys += [cy - th / 2 - m, cy + th / 2 + m]
             else:
@@ -2577,15 +2583,20 @@ class _MMCanvas:
             if kind == 'shape':
                 out.extend(self._shape_lout(P, *a))
             elif kind == 'text':
-                cx, cy, lines, pt, bold, colour, bg, align, tw, th = a
-                if align == 'l':
+                cx, cy, lines, pt, bold, colour, bg, align, tw, th, angle = a
+                if angle:
+                    align = 'c'
+                elif align == 'l':
                     cx += tw / 2
                 elif align == 'r':
                     cx -= tw / 2
                 opts = 'margin { %s } outlinestyle { noline }' % ('0.06c' if bg else '0c')
                 if bg:
                     opts += ' paint { %s }' % bg
-                out.append('@Box translate { CTR to %s } %s { %s }' % (P(cx, cy), opts, _mm_text_obj(lines, pt, bold, colour, align)))
+                obj = _mm_text_obj(lines, pt, bold, colour, align)
+                if angle:
+                    obj = '%gd @Rotate { %s }' % (angle, obj)
+                out.append('@Box translate { CTR to %s } %s { %s }' % (P(cx, cy), opts, obj))
             else:
                 pts, head, tail, dash, width, colour, (alen, awid) = a
                 common = 'pathwidth { %.3fc } pathcolour { %s }' % (width, colour or _MM_INK)
@@ -4799,6 +4810,231 @@ def _mm_erdiagram(src: str):
     return _mm_draw_rel(src, nodes, order, edges, {}, {}, direction, draw_node)
 
 
+
+# --- xy charts and git graphs -------------------------------------------------------------------------------------
+
+def _mm_nice_ticks(lo: float, hi: float, n: int = 6) -> list:
+    """round tick values covering lo..hi, about n of them"""
+    if hi <= lo:
+        hi = lo + 1
+    raw = (hi - lo) / max(1, n)
+    mag = 10 ** _mmath.floor(_mmath.log10(raw))
+    step = next(s * mag for s in (1, 2, 2.5, 5, 10) if s * mag >= raw)
+    t = _mmath.floor(lo / step + 1e-9) * step
+    out = []
+    while t <= hi + step * 1e-6:
+        out.append(round(t, 10))
+        t += step
+    return out
+
+
+def _mm_xychart_beta(src: str):
+    body = _mm_body_lines(src)
+    title, xcats, xtitle, ytitle, yr, series = _mm_title(src), None, '', '', None, []
+    xr = None
+    for st in body:
+        low = st.lower()
+        if low.startswith('title'):
+            title = _mm_text(st[5:].strip())
+        elif low.startswith('x-axis'):
+            rest = st[6:].strip()
+            m = re.match(r'("[^"]*"|[^\s\[]+)?\s*(\[.*\])?\s*(?:([-\d.]+)\s*-->\s*([-\d.]+))?\s*$', rest)
+            if m:
+                if m.group(1) and not re.fullmatch(r'[-\d.]+', m.group(1) or ''):
+                    xtitle = _mm_text(m.group(1))
+                if m.group(2):
+                    xcats = [_mm_text(x) for x in re.findall(r'"[^"]*"|[^,\[\]]+', m.group(2)[1:-1]) if x.strip()]
+                if m.group(3):
+                    xr = (float(m.group(3)), float(m.group(4)))
+        elif low.startswith('y-axis'):
+            rest = st[6:].strip()
+            m = re.match(r'("[^"]*"|[^\s]+?)?\s*(?:([-\d.]+)\s*-->\s*([-\d.]+))?\s*$', rest)
+            if m:
+                if m.group(1) and not re.fullmatch(r'[-\d.]+', m.group(1)):
+                    ytitle = _mm_text(m.group(1))
+                if m.group(2):
+                    yr = (float(m.group(2)), float(m.group(3)))
+        else:
+            m = re.match(r'(line|bar)\s*(?:"[^"]*"\s*)?\[(.*)\]\s*$', st, re.I)
+            if m:
+                vals = [float(v) for v in re.findall(r'[-+]?\d*\.?\d+(?:e[-+]?\d+)?', m.group(2))]
+                if vals:
+                    series.append((m.group(1).lower(), vals))
+    if not series:
+        return None
+    n = max(len(v) for _k, v in series)
+    if not xcats:
+        if xr:
+            xcats = [_mm_num(str(xr[0] + (xr[1] - xr[0]) * i / max(1, n - 1))) for i in range(n)]
+        else:
+            xcats = [str(i + 1) for i in range(n)]
+    n = max(n, len(xcats))
+    allv = [v for _k, vs in series for v in vs]
+    lo, hi = yr if yr else (min(0.0, min(allv)), max(allv))
+    ticks = _mm_nice_ticks(lo, hi)
+    if not yr:
+        lo, hi = min(lo, ticks[0]), max(hi, ticks[-1])
+    else:
+        ticks = [t for t in ticks if lo - 1e-9 <= t <= hi + 1e-9]
+    W, H = 12.5, 6.5
+    tick_w = max(_mm_w(_mm_num(str(t)), 8) for t in ticks)
+    x0 = tick_w + 0.25 + (0.6 if ytitle else 0)
+    band = W / n
+    cv = _MMCanvas()
+
+    def Y(v):
+        return H - (v - lo) / (hi - lo) * H if hi > lo else H
+
+    def X(i):
+        return x0 + band * (i + 0.5)
+    for t in ticks:
+        y = Y(t)
+        cv.line([(x0, y), (x0 + W, y)], colour='rgb 0.86 0.87 0.90', width=0.015, z=-1)
+        cv.text(x0 - 0.15, y, [_mm_num(str(t))], 8, align='r', colour='rgb 0.30 0.33 0.40')
+    cv.line([(x0, 0), (x0, H)], colour='rgb 0.45 0.48 0.55', width=0.02, z=0)
+    cv.line([(x0, Y(max(lo, 0)) if lo <= 0 <= hi else H), (x0 + W, Y(max(lo, 0)) if lo <= 0 <= hi else H)],
+            colour='rgb 0.45 0.48 0.55', width=0.02, z=0)
+    # category labels: slanted when they would not fit side by side
+    lab_w = max(_mm_w(c, 8) for c in xcats)
+    slant = lab_w > band - 0.1
+    for i, c in enumerate(xcats):                     # labels too wide side by side: on two rows
+        row = i % 2 if slant else 0
+        if row:
+            cv.line([(X(i), H + 0.05), (X(i), H + 0.5)], colour='rgb 0.75 0.77 0.82', width=0.012, z=-1)
+        cv.text(X(i), H + 0.3 + row * 0.4, [c], 8, colour='rgb 0.30 0.33 0.40')
+    bars = [vs for k, vs in series if k == 'bar']
+    nb = len(bars)
+    bi = 0
+    for si, (kind, vs) in enumerate(series):
+        col = _mm_colour(_MM_PALETTE[si % len(_MM_PALETTE)])
+        if kind == 'bar':
+            bw = band * 0.7 / nb
+            for i, v in enumerate(vs):
+                xc = X(i) - band * 0.35 + bw * (bi + 0.5)
+                base = Y(max(lo, min(hi, 0))) if lo <= 0 <= hi else H
+                y = Y(v)
+                cv.shape('rect', xc, (y + base) / 2, bw * 0.92, max(0.01, abs(base - y)), col, col, 0.01, z=1)
+            bi += 1
+        else:
+            pts = [(X(i), Y(v)) for i, v in enumerate(vs)]
+            cv.line(pts, colour=col, width=0.045, z=2)
+            for p in pts:
+                cv.shape('circle', p[0], p[1], 0.13, 0.13, col, col, 0.01, z=3)
+    if ytitle:
+        lines = [ytitle]
+        tw, th = _mm_text_size(lines, 9)
+        cv.text(th / 2, H / 2, lines, 9, angle=90, colour='rgb 0.20 0.22 0.27')
+    if xtitle:
+        _x0, _y0, _x1, y1 = cv.bbox()
+        cv.text(x0 + W / 2, y1 + 0.35, [xtitle], 9, colour='rgb 0.20 0.22 0.27')
+    _mm_add_title(cv, title)
+    return cv
+
+
+def _mm_gitgraph(src: str):
+    body = _mm_body_lines(src)
+    branches = {'main': {'lane': 0, 'head': None, 'order': 0}}
+    first = re.sub(r'\A\s*---\n.*?\n---[ \t]*\n', '', src.replace('\r', ''), flags=re.S).strip().split('\n')[0]
+    m = re.search(r'mainBranchName\s*[\'"]?\s*:\s*[\'"]([^\'"]+)', src)
+    main = m.group(1) if m else 'main'
+    if main != 'main':
+        branches = {main: {'lane': 0, 'head': None, 'order': 0}}
+    cur = main
+    commits = []
+
+    def attrs(s):
+        return {k.lower(): _mm_text(v) for k, v in re.findall(r'(\w+)\s*:\s*("[^"]*"|\S+)', s)}
+    for st in body:
+        low = st.lower()
+        if low.startswith('commit'):
+            a = attrs(st[6:])
+            c = {'id': a.get('id', ''), 'tag': a.get('tag', ''), 'type': a.get('type', 'NORMAL').upper(),
+                 'branch': cur, 'parents': [branches[cur]['head']] if branches[cur]['head'] is not None else []}
+            commits.append(c)
+            branches[cur]['head'] = len(commits) - 1
+        elif low.startswith('branch '):
+            parts = st.split(None, 1)[1]
+            name = re.split(r'\s+order\s*:', parts)[0].strip().strip('"')
+            om = re.search(r'order\s*:\s*(\d+)', parts)
+            if name not in branches:
+                branches[name] = {'lane': len(branches), 'head': branches[cur]['head'],
+                                  'order': int(om.group(1)) if om else len(branches)}
+            cur = name
+        elif low.startswith(('checkout ', 'switch ')):
+            name = st.split(None, 1)[1].strip().strip('"')
+            if name not in branches:
+                branches[name] = {'lane': len(branches), 'head': branches[cur]['head'], 'order': len(branches)}
+            cur = name
+        elif low.startswith('merge '):
+            rest = st.split(None, 1)[1]
+            name = rest.split()[0].strip('"')
+            a = attrs(rest[len(name) + 1:])
+            if name in branches:
+                ps = [p for p in (branches[cur]['head'], branches[name]['head']) if p is not None]
+                commits.append({'id': a.get('id', ''), 'tag': a.get('tag', ''), 'type': a.get('type', 'MERGE').upper(),
+                                'branch': cur, 'parents': ps, 'merge': True})
+                branches[cur]['head'] = len(commits) - 1
+        elif low.startswith('cherry-pick'):
+            a = attrs(st[11:])
+            commits.append({'id': a.get('id', '') and 'cherry: ' + a.get('id', ''), 'tag': a.get('tag', ''),
+                            'type': 'CHERRY', 'branch': cur,
+                            'parents': [branches[cur]['head']] if branches[cur]['head'] is not None else []})
+            branches[cur]['head'] = len(commits) - 1
+    if not commits:
+        return None
+    lanes = sorted(branches, key=lambda b: (branches[b]['order'], branches[b]['lane']))
+    used = [b for b in lanes if any(c['branch'] == b for c in commits)]
+    lane_y = {b: i * 1.5 for i, b in enumerate(used)}
+    colour = {b: _mm_colour(_MM_PALETTE[i % len(_MM_PALETTE)]) for i, b in enumerate(lanes)}
+    name_w = max(_mm_w(b, 9, True) for b in used) + 0.5
+    lab_w = max([_mm_w(c['id'], 7.5) for c in commits] or [0])
+    step = max(1.1, (lab_w + 0.25) / 2)               # names under the commits, on two rows
+    x0 = name_w + 0.6
+    X = {i: x0 + i * step for i in range(len(commits))}
+    cv = _MMCanvas()
+    for b in used:                                    # the branch names, in a pill of the branch's colour
+        y = lane_y[b]
+        cv.shape('stadium', name_w / 2, y, name_w, 0.5, _mm_tint(colour[b], 0.7), colour[b], 0.022, z=2)
+        cv.text(name_w / 2, y, [b], 9, bold=True, z=5)
+        first_x = min(X[i] for i, c in enumerate(commits) if c['branch'] == b)
+        last_x = max(X[i] for i, c in enumerate(commits) if c['branch'] == b)
+        cv.line([(name_w, y), (first_x if b == used[0] else name_w + 0.3, y)], colour='rgb 0.80 0.82 0.86',
+                dash='dashed', width=0.02, z=0)
+        cv.line([(first_x, y), (last_x, y)], colour=colour[b], width=0.06, z=1)
+    for i, c in enumerate(commits):
+        x, y = X[i], lane_y[c['branch']]
+        for k, p in enumerate(c['parents']):
+            pc = commits[p]
+            px, py = X[p], lane_y[pc['branch']]
+            if py == y:
+                continue
+            col = colour[pc['branch']] if c.get('merge') and k > 0 else colour[c['branch']]
+            mx = (px + x) / 2
+            cv.curve((px, py), (mx, py), (mx, y), (x, y), colour=col, width=0.06, z=1)
+        col = colour[c['branch']]
+        if c['type'] == 'HIGHLIGHT':
+            cv.shape('rect', x, y, 0.42, 0.42, col, 'rgb 0.2 0.22 0.27', 0.03, z=3)
+        elif c['type'] == 'REVERSE':
+            cv.shape('circle', x, y, 0.42, 0.42, col, 'rgb 0.2 0.22 0.27', 0.03, z=3)
+            cv.line([(x - 0.12, y - 0.12), (x + 0.12, y + 0.12)], colour='rgb 1 1 1', width=0.035, z=4)
+            cv.line([(x - 0.12, y + 0.12), (x + 0.12, y - 0.12)], colour='rgb 1 1 1', width=0.035, z=4)
+        else:
+            cv.shape('circle', x, y, 0.42, 0.42, col, 'rgb 1 1 1' if not c.get('merge') else col, 0.04, z=3)
+            if c.get('merge'):
+                cv.shape('circle', x, y, 0.2, 0.2, 'rgb 1 1 1', 'rgb 1 1 1', 0.01, z=4)
+        if c['id']:                                   # the commit's name below it, every other one lower
+            low = 0.36 if i % 2 else 0
+            if low:
+                cv.line([(x, y + 0.22), (x, y + 0.5)], colour='rgb 0.75 0.77 0.82', width=0.012, z=0)
+            cv.text(x, y + 0.42 + low, [c['id']], 7.5, colour='rgb 0.25 0.28 0.35', bg='rgb 1 1 1', z=5)
+        if c['tag']:
+            tw, th = _mm_text_size([c['tag']], 7.5)
+            cv.shape('folded', x, y - 0.55, tw + 0.3, th + 0.18, 'rgb 1.0 0.976 0.835', _MM_NOTE_LINE, 0.02, z=4)
+            cv.text(x, y - 0.55, [c['tag']], 7.5, z=5)
+    _mm_add_title(cv, _mm_title(src))
+    return cv
+
+
 # --- the diagram as Lout ----------------------------------------------------------------------------------------
 
 def _mm_kind(src: str) -> str:
@@ -4840,7 +5076,9 @@ def _mermaid_to_lout(src: str) -> str | None:
         # filling this one (a display would move to the next page and leave this one's foot empty)
         global _mermaid_floats
         _mermaid_floats = True
-        return '@Figure @Location { TryAfterLine } { @Centre %s }' % obj
+        # (an empty paragraph after it: a figure that is the very last thing and does not fit on the last page is
+        # otherwise dropped by Lout without a word)
+        return '@Figure @Location { TryAfterLine } %s\n@LP\n{}' % obj
     return '@CentredDisplay %s' % obj
 
 
