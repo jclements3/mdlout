@@ -64,6 +64,12 @@ def lout_escape(text: str) -> str:
 _LONG_WORD = re.compile(r'\S{31,}')
 
 
+def _breakable_url(escaped: str) -> str:
+    """An address (escaped for Lout) may break after each / _ - . ? = , and &: one longer than its column (a
+    SharePoint path of underscores) was printed over the text beside it."""
+    return re.sub(r'("/"|"&"|[_.?=,-])(?=\S)', r'\1 &0p ', escaped)
+
+
 def _breakable(escaped: str) -> str:
     """A long word (a bare address, a path) may break after each slash: Lout cannot break a word, and one wider than
     the column is squeezed until its letters print over the text beside it. Only the escaped text's own slashes
@@ -449,6 +455,29 @@ def _ph_reset() -> None:
     _ph_store.clear()
 
 
+_IMAGE_BASE = ['.']      # the directory a document's relative picture paths are read from (the input's)
+_IMAGE_SAID: set = set()
+
+
+def _image_unusable(url: str) -> str:
+    """Why a picture cannot be drawn ('' when it can): a file that is not there (a document converted from Word
+    without its media folder), or a Windows metafile (EMF/WMF), which neither back end reads. Said once on stderr;
+    the page shows the reason in its place instead of Lout's "EPS file ignored"."""
+    u = url.strip().strip('<>')
+    if re.match(r'(?i)^(?:[a-z][a-z0-9+.-]*:|#)', u):
+        return ''
+    path = urllib.parse.unquote(u.split('#')[0].split('?')[0])
+    why = ''
+    if path.lower().endswith(('.emf', '.wmf')):
+        why = 'picture %s: a Windows metafile, not shown' % os.path.basename(path)
+    elif not os.path.isfile(os.path.join(_IMAGE_BASE[0], path)):
+        why = 'picture %s not found' % path
+    if why and why not in _IMAGE_SAID:
+        _IMAGE_SAID.add(why)
+        print('  ' + why, file=sys.stderr)
+    return why
+
+
 def convert_inline(text: str) -> str:
     """Convert a line of Markdown inline formatting to Lout markup."""
     _ph_reset()
@@ -479,6 +508,9 @@ def _convert_inline_inner(text: str) -> str:
         global _needs_svgmacros
         _needs_svgmacros = True
         return _ph_put('@Math { "' + _lout_string_encode(body) + '" }')
+    # (a paragraph that opens with an escaped enumerator, "\(a\) National Institute...", as pandoc writes Word's
+    # "(a)": parentheses, not maths)
+    result = re.sub(r'^(\s*)\\\(([A-Za-z0-9]{1,4})\\\)(?=\s)', lambda m: m.group(1) + _ph_put('(' + lout_escape(m.group(2)) + ')'), result)
     result = re.sub(r'\\\((.+?)\\\)', _math_paren_repl, result, flags=re.DOTALL)
 
     # Inline math: $...$ — single-dollar pairs. Avoid $$..$$ adjacency, and
@@ -511,12 +543,15 @@ def _convert_inline_inner(text: str) -> str:
         url = m.group(2)
         label = m.group(3)
         num = _fig_labels.get(label, '?')
+        gone = _image_unusable(url)
         global _needs_svgmacros
         # Record alt text for HTML a11y annotation. The visible caption is
         # already rendered by Lout below; this list feeds the scaffold's
         # hidden <figure role="img" aria-label> sidecar (screen readers).
         _html_image_alts.append((alt or f'Figure {num}', url))
-        if url.lower().endswith('.svg'):
+        if gone:
+            graphic = f'@I {{ ({lout_escape(gone)}) }}'
+        elif url.lower().endswith('.svg'):
             _needs_svgmacros = True
             graphic = f'@SVGFile {{ "{url}" }}'
         else:
@@ -535,6 +570,9 @@ def _convert_inline_inner(text: str) -> str:
     def _image_repl(m: re.Match) -> str:
         alt = m.group(1)
         url = m.group(2)
+        gone = _image_unusable(url)
+        if gone:
+            return _ph_put(_convert_inline_inner(alt) + ' ' if alt else '') + _ph_put(f'@I {{ ({lout_escape(gone)}) }}')
         global _needs_svgmacros
         # Capture alt for HTML a11y; Lout's SVG back end doesn't propagate
         # this so we surface it through a hidden landmark in the scaffold.
@@ -599,7 +637,12 @@ def _convert_inline_inner(text: str) -> str:
         if url.strip().startswith('#'):
             # a place in this document (a Word table of contents): its text; a footnote saying "#scope" helps nobody
             return _ph_put(link_text)
-        return _ph_put(f'{link_text} @FootNote {{ @F {{ {lout_escape(url)} }} }}')
+        if _IN_TABLE_CELL[0]:
+            # a footnote cannot leave a table (Lout: "object too high for 0.0c space"), and an address in a narrow
+            # column is squeezed over its neighbours: the text with a number, the addresses listed under the table
+            _TABLE_LINKS.append(url)
+            return _ph_put(f'{link_text} [{len(_TABLE_LINKS)}]')
+        return _ph_put(f'{link_text} @FootNote {{ @F {{ {_breakable_url(lout_escape(url))} }} }}')
     result = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', _link_repl, result)
 
     # Phase 2: Convert formatting spans (extract into placeholders so the
@@ -764,6 +807,19 @@ def _is_grid_table_line(line: str) -> bool:
     return bool(_GRID_TABLE_BORDER_RE.match(s)) or (s.startswith('|') and s.endswith('|'))
 
 
+def _converted_math(m: re.Match) -> str:
+    """pandoc's gfm math $`x`$: as $x$ when it is maths; as its text when it is words a Word equation was used to set
+    (a list of CCIs stacked in an array: "\\begin{array}{r} CCI000011,CCI002121, \\\\ CCI003617 \\end{array}")"""
+    x = m.group(1)
+    plain = re.sub(r'\\(?:text|mathrm|textrm)\{([^{}]*)\}', r'\1', x).replace('~', ' ')
+    plain = re.sub(r'\\(?:begin|end)\{array\}(?:\{[^}]*\})?|\\\\|\\[,;: ]', ' ', plain)
+    if re.fullmatch(r'[A-Za-z0-9,.;:()/\-\s]*[A-Za-z][A-Za-z0-9,.;:()/\-\s]*', plain) and re.search(r'[A-Za-z]{2}', plain):
+        return re.sub(r'\s+', ' ', plain).strip()
+    if '\n' in x:
+        return m.group(0)
+    return '$' + x + '$'
+
+
 def _clean_converted_markdown(text: str) -> str:
     """What converters (pandoc from Word) leave in Markdown that is not for the reader, outside code: HTML comments,
     anchor spans and other span/u/font/div tags (their text kept), pictures given as <img> tags (a picture of a file
@@ -782,7 +838,7 @@ def _clean_converted_markdown(text: str) -> str:
         t = re.sub(r'<img\b[^>]*?\balt="([^"]*)"[^>]*>', r'\1', t, flags=re.S | re.I)
         t = re.sub(r'<img\b[^>]*>', '', t, flags=re.S | re.I)
         t = re.sub(r'</?(?:span|u|font|ins|mark|div)\b[^>]*>', '', t, flags=re.I)
-        t = re.sub(r'\$`([^`\n]+)`\$', r'$\1$', t)
+        t = re.sub(r'\$`([^`]+)`\$', _converted_math, t)
         prev = None
         while prev != t:
             prev = t
@@ -894,7 +950,8 @@ def parse_markdown(text: str) -> list[Block]:
             continue
         m = _HEADING_RE.match(stripped)
         if m:
-            text = re.sub(r'^(?:\*{1,3}\s*\*{1,3}\s*)+|(?:\s*\*{1,3}\s*\*{1,3})+$', '', m.group(2)).strip()
+            # (empty pairs only: "* *" or "****"; the "**" that opens "**3.0 Title**n" is bold, and stays)
+            text = re.sub(r'^(?:\*{1,3}\s+\*{1,3}\s*|\*{4,6}\s*)+|(?:\s*\*{1,3}\s+\*{1,3}|\s*\*{4,6})+$', '', m.group(2)).strip()
             if re.search(r'\w', text):
                 blocks.append(Block(type=BlockType.HEADING, level=len(m.group(1)), content=text))
             i += 1
@@ -1213,7 +1270,8 @@ class _HtmlTableReader(_html_parser.HTMLParser):
 
     def _brk(self) -> None:
         if self.cell is not None and self.cell and not ''.join(self.cell).rstrip().endswith('<br>'):
-            if ''.join(self.cell).strip():
+            # a list item's own paragraph (<li><p>text</p>) stays on its bullet's line
+            if ''.join(self.cell).strip() and not ''.join(self.cell).rstrip(' ').endswith('\u2022'):
                 self.cell.append('<br>')
 
     def handle_starttag(self, tag, attrs):
@@ -1297,7 +1355,8 @@ class _HtmlTableReader(_html_parser.HTMLParser):
             text = re.sub(r'\s+', ' ', ''.join(self.cell))
             text = re.sub(r'\s*<br>\s*', '<br>', text)
             text = re.sub(r'^(<br>)+|(<br>)+$', '', text).strip()
-            text = re.sub(r'\*\*\s*\*\*', '', text).replace('|', '\\|')
+            # one bold run closed and the next opened ("**a** **b**", "**C****I**"): joined, the space between kept
+            text = re.sub(r'\*\*(\s*)\*\*', lambda m: ' ' if m.group(1) else '', text).replace('|', '\\|')
             if self.rows:
                 col = len(self.rows[-1])
                 self.rows[-1].append(text)
@@ -1946,14 +2005,15 @@ def _generate_slides_body(blocks: list[Block]) -> list[str]:
 # A heading that carries its own number ("1.2 Scope", "A.3 Terms", "4. Results"): Lout measures a word to its last
 # glyph's ink, so after a digit with a wide right side bearing (Helvetica's "1") the word space all but vanishes
 # ("1.1Purpose"). The number and the title are set apart by a fixed half-em gap instead.
-_HEADING_NUMBER = re.compile(r'^((?:[A-Z]\.)?\d+(?:\.\d+)*\.?)\s+(\S.*)$')
+_HEADING_NUMBER = re.compile(r'^(\*{0,3})((?:[A-Z]\.)?\d+(?:\.\d+)*\.?)\s+(\S.*)$')
 
 
 def _heading_inline(content: str) -> str:
+    # a bold or italic run that opens before the number ("**3.0 Title**") is moved past it, onto the title
     m = _HEADING_NUMBER.match(content.strip())
     if not m:
         return convert_inline(content)
-    return f'{convert_inline(m.group(1))} &0.5f {convert_inline(m.group(2))}'
+    return f'{convert_inline(m.group(2))} &0.5f {convert_inline(m.group(1) + m.group(3))}'
 
 
 # ---------------------------------------------------------------------------
@@ -5501,8 +5561,10 @@ def _block_to_lout(block: Block) -> str:
             return f'@PP\n{convert_inline(block.content)}'
         case BlockType.HEADING:
             level = min(block.level, 6)
-            # @OneRow: a heading of two lines is never split by a page break
-            return f'{_HEADING_GAP[level]}\n@Display {_HEADING_FONTS[level]} {{ @OneRow {{ {_heading_inline(block.content)} }} }}'
+            # @OneRow: a heading of two lines is never split by a page break; ragged and unhyphenated: hyphenation
+            # left a long heading's first line overfull, its spaces squeezed to nothing ("RequirementsTraceability")
+            return (f'{_HEADING_GAP[level]}\n@Display {_HEADING_FONTS[level]} '
+                    f'{{ @OneRow {{ {{ ragged nohyphen }} @Break {{ {_heading_inline(block.content)} }} }} }}')
         case BlockType.CODE_BLOCK:
             # In HTML mode, route language-tagged code blocks through
             # @SVG so the actual <pre><code class="language-X"> reaches
@@ -5806,7 +5868,22 @@ def _table_height_pt(rows: list[list[str]], num_cols: int, widths: list[float], 
     return total
 
 
+_CELL_STRUT = '{ @VStrut above { 0.45v } below { 0.45v } {} }'
+_IN_TABLE_CELL = [False]     # convert_inline is converting a table cell's text
+_TABLE_LINKS: list = []      # the addresses of the links in the table being converted, in order
+
+
 def _table_to_lout(block: Block) -> str:
+    _TABLE_LINKS.clear()
+    out = _table_to_lout_body(block)
+    if out and _TABLE_LINKS:
+        notes = ' @LLP\n'.join(f'[{k}]~~{{ @F {{ {_breakable_url(lout_escape(u))} }} }}' for k, u in enumerate(_TABLE_LINKS, 1))
+        out += f'\n@DP\n{{ -1p }} @Font {{ {{ ragged nohyphen }} @Break {{ {notes} }} }}'
+    _TABLE_LINKS.clear()
+    return out
+
+
+def _table_to_lout_body(block: Block) -> str:
     if not block.rows:
         return ''
     num_cols = max(len(row) for row in block.rows)
@@ -5839,7 +5916,16 @@ def _table_to_lout(block: Block) -> str:
         bold = has_header and ri == 0
         cells = []
         for ci in range(num_cols):
-            val = convert_inline(padded[ci])
+            _IN_TABLE_CELL[0] = True
+            try:
+                val = convert_inline(padded[ci])
+            finally:
+                _IN_TABLE_CELL[0] = False
+            if ' @LLP\n' in val:
+                # a cell's lines (<br>, list items): a cell is no galley, so after a line that wraps the next would be
+                # set close under it (mark-to-mark from the wrapped line's first row); a strut at each line's end and
+                # start keeps the line spacing
+                val = val.replace(' @LLP\n', f' &0iu {_CELL_STRUT} @LLP\n{_CELL_STRUT} &0iu ')
             if bold:
                 val = f'@B {{ {val} }}'
             cells.append(f'{cols[ci]} {{ {val} }}')
@@ -5935,10 +6021,45 @@ def _fold_long_lines(src: str) -> str:
     return '\n'.join(out)
 
 
+def _lout_nbsp(src: str) -> str:
+    """A no-break space (U+00A0) has no glyph in Lout's fonts (Lout warns, and prints a space): Lout's own
+    unbreakable space '~' where it is a symbol, and a plain space inside a quoted word, a comment or verbatim text
+    (a space there is part of the word already)."""
+    out, verb = [], False
+    for line in src.split('\n'):
+        if '@Begin' in line and 'Verbatim' in line:
+            verb = True
+        if '@End' in line and 'Verbatim' in line:
+            verb = False
+        if verb or '\xa0' not in line:
+            out.append(line.replace('\xa0', ' '))
+            continue
+        buf, q, k = [], False, 0
+        while k < len(line):
+            c = line[k]
+            if c == '"':
+                q = not q
+            elif q and c == '\\':
+                buf.append(c)
+                k += 1
+                c = line[k] if k < len(line) else ''
+            elif not q and c == '#':
+                buf.append(line[k:].replace('\xa0', ' '))
+                break
+            elif c == '\xa0':
+                c = ' ' if q else '~'
+            buf.append(c)
+            k += 1
+        out.append(''.join(buf))
+    return '\n'.join(out)
+
+
 def _lout_bytes(src: str) -> bytes:
     """The Lout source as Lout reads it: Latin-1 bytes, each character outside Latin-1 replaced by the byte of the
     same glyph in Lout's encoding (_LOUT_GLYPH), and one with no glyph there by '?' (said on stderr, once each)."""
     src = _fold_long_lines(src)
+    if '\xa0' in src:
+        src = _lout_nbsp(src)
     out, missing = [], {}
     for ch in src:
         o = ord(ch)
@@ -5985,6 +6106,17 @@ def _find_lout_lib(lout_bin: str) -> list[str]:
         if p.is_dir():
             flags.extend([flag, str(p)])
     return flags
+
+
+def _read_lout_svg(path: str) -> str:
+    """Lout's SVG output: UTF-8, except what it passes through as it came (a mermaid or raw block's text), which is
+    in the Latin-1 bytes Lout was given: each byte that is not part of a UTF-8 character read as Latin-1."""
+    import codecs
+    try:
+        codecs.lookup_error('mdlout-latin1')
+    except LookupError:
+        codecs.register_error('mdlout-latin1', lambda ex: (ex.object[ex.start:ex.end].decode('latin-1'), ex.end))
+    return Path(path).read_bytes().decode('utf-8', errors='mdlout-latin1')
 
 
 def _run_lout(lout_bin: str, lout_flags: list[str], lt_file: str, ps_file: str,
@@ -7092,10 +7224,9 @@ def _build_html_scaffold(
                 head_parts.append(f'<style>{css_text}</style>')
                 info['highlightjs_css'] = f'{css_path} (inlined)'
             else:
-                head_parts.append(
-                    f'<link rel="stylesheet" href="{_HLJS_CDN_CSS}">'
-                )
-                info['highlightjs_css'] = f'{_HLJS_CDN_CSS} (CDN fallback)'
+                # no local copy: the code stays plain rather than load from the internet (an offline network
+                # never reaches the CDN; --external-assets asks for it)
+                info['highlightjs_css'] = 'not found locally: code not coloured (--external-assets for the CDN)'
             js_text, js_path = _read_text_if_exists(_HLJS_JS_CANDIDATES)
             if js_text is not None:
                 head_parts.append(
@@ -7104,11 +7235,7 @@ def _build_html_scaffold(
                 )
                 info['highlightjs_js'] = f'{js_path} (inlined)'
             else:
-                head_parts.append(
-                    f'<script defer src="{_HLJS_CDN_JS}" '
-                    f'onload="hljs.highlightAll()"></script>'
-                )
-                info['highlightjs_js'] = f'{_HLJS_CDN_JS} (CDN fallback)'
+                info['highlightjs_js'] = 'not found locally: code not coloured (--external-assets for the CDN)'
 
     # ---- Init script --------------------------------------------------------
     # Runs once both KaTeX auto-render and abcjs are loaded. We hook
@@ -7518,7 +7645,8 @@ import xml.etree.ElementTree as ET  # noqa: E402
 # the PDF standard fonts (Times, Helvetica, Courier, Symbol, ZapfDingbats):
 # every PDF reader has them, and their metrics are the ones Lout set the text
 # with, so nothing is embedded and nothing extra is needed: Python alone.
-# Not drawn: links, clipping and CSS styles; a texture fill becomes a tint.
+# Links (Lout's link sources and targets) become PDF link annotations.
+# Not drawn: clipping and CSS styles; a texture fill becomes a tint.
 
 _SVGPDF_SYMBOL = '20:20 21:21 23:23 25:25 26:26 28:28 29:29 2b:2b 2c:2c 2e:2e 2f:2f 30:30 31:31 32:32 33:33 34:34 35:35 36:36 37:37 38:38 39:39 3a:3a 3b:3b 3c:3c 3d:3d 3e:3e 3f:3f 5b:5b 5d:5d 5f:5f 7b:7b 7c:7c 7d:7d a9:e3 ac:d8 ae:e2 b0:b0 b1:b1 b5:6d d7:b4 f7:b8 192:a6 391:41 392:42 393:47 394:44 395:45 396:5a 397:48 398:51 399:49 39a:4b 39b:4c 39c:4d 39d:4e 39e:58 39f:4f 3a0:50 3a1:52 3a3:53 3a4:54 3a5:55 3a6:46 3a7:43 3a8:59 3a9:57 3b1:61 3b2:62 3b3:67 3b4:64 3b5:65 3b6:7a 3b7:68 3b8:71 3b9:69 3ba:6b 3bb:6c 3bd:6e 3be:78 3bf:6f 3c0:70 3c1:72 3c2:56 3c3:73 3c4:74 3c5:75 3c6:66 3c7:63 3c8:79 3c9:77 3d1:4a 3d2:a1 3d5:6a 3d6:76 2022:b7 2026:bc 2032:a2 2033:b2 203e:60 2044:a4 2111:c1 2118:c3 211c:c2 2122:e4 2135:c0 2190:ac 2191:ad 2192:ae 2193:af 2194:ab 21b5:bf 21d0:dc 21d1:dd 21d2:de 21d3:df 21d4:db 2200:22 2202:b6 2203:24 2205:c6 2207:d1 2208:ce 2209:cf 220b:27 220f:d5 2211:e5 2212:2d 2217:2a 221a:d6 221d:b5 221e:a5 2220:d0 2227:d9 2228:da 2229:c7 222a:c8 222b:f2 2234:5c 223c:7e 2245:40 2248:bb 2260:b9 2261:ba 2264:a3 2265:b3 2282:cc 2283:c9 2284:cb 2286:cd 2287:ca 2295:c5 2297:c4 22a5:5e 22c5:d7 2320:f3 2321:f5 239b:e6 239c:e7 239d:e8 239e:f6 239f:f7 23a0:f8 23a1:e9 23a2:ea 23a3:eb 23a4:f9 23a5:fa 23a6:fb 23a7:ec 23a8:ed 23a9:ee 23aa:ef 23ab:fc 23ac:fd 23ad:fe 23ae:f4 23af:be 23d0:bd 25ca:e0 2660:aa 2663:a7 2665:a9 2666:a8 27e8:e1 27e9:f1'
 _SVGPDF_DINGBATS_TABLE = '20:20 2192:d5 2194:d6 2195:d7 2460:ac 2461:ad 2462:ae 2463:af 2464:b0 2465:b1 2466:b2 2467:b3 2468:b4 2469:b5 25a0:6e 25b2:73 25bc:74 25c6:75 25cf:6c 25d7:77 2605:48 260e:25 261b:2a 261e:2b 2660:ab 2663:a8 2665:aa 2666:a9 2701:21 2702:22 2703:23 2704:24 2706:26 2707:27 2708:28 2709:29 270c:2c 270d:2d 270e:2e 270f:2f 2710:30 2711:31 2712:32 2713:33 2714:34 2715:35 2716:36 2717:37 2718:38 2719:39 271a:3a 271b:3b 271c:3c 271d:3d 271e:3e 271f:3f 2720:40 2721:41 2722:42 2723:43 2724:44 2725:45 2726:46 2727:47 2729:49 272a:4a 272b:4b 272c:4c 272d:4d 272e:4e 272f:4f 2730:50 2731:51 2732:52 2733:53 2734:54 2735:55 2736:56 2737:57 2738:58 2739:59 273a:5a 273b:5b 273c:5c 273d:5d 273e:5e 273f:5f 2740:60 2741:61 2742:62 2743:63 2744:64 2745:65 2746:66 2747:67 2748:68 2749:69 274a:6a 274b:6b 274d:6d 274f:6f 2750:70 2751:71 2752:72 2756:76 2758:78 2759:79 275a:7a 275b:7b 275c:7c 275d:7d 275e:7e 2761:a1 2762:a2 2763:a3 2764:a4 2765:a5 2766:a6 2767:a7 2776:b6 2777:b7 2778:b8 2779:b9 277a:ba 277b:bb 277c:bc 277d:bd 277e:be 277f:bf 2780:c0 2781:c1 2782:c2 2783:c3 2784:c4 2785:c5 2786:c6 2787:c7 2788:c8 2789:c9 278a:ca 278b:cb 278c:cc 278d:cd 278e:ce 278f:cf 2790:d0 2791:d1 2792:d2 2793:d3 2794:d4 2798:d8 2799:d9 279a:da 279b:db 279c:dc 279d:dd 279e:de 279f:df 27a0:e0 27a1:e1 27a2:e2 27a3:e3 27a4:e4 27a5:e5 27a6:e6 27a7:e7 27a8:e8 27a9:e9 27aa:ea 27ab:eb 27ac:ec 27ad:ed 27ae:ee 27af:ef 27b1:f1 27b2:f2 27b3:f3 27b4:f4 27b5:f5 27b6:f6 27b7:f7 27b8:f8 27b9:f9 27ba:fa 27bb:fb 27bc:fc 27bd:fd 27be:fe'
@@ -7668,6 +7796,9 @@ class _SvgPdf:
         self.skipped = {}
         self.symbol = _svgpdf_table(_SVGPDF_SYMBOL)
         self.base_dir = '.'
+        self.ctm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)   # SVG user space -> PDF page space, for the links' boxes
+        self.page_links = []    # this page's link sources: (href, (x0, y0, x1, y1)) in PDF page space
+        self.dests = {}         # link target id -> (page index, x, y) in PDF page space
 
     # -- objects ---------------------------------------------------------
     def obj(self, data):
@@ -8212,12 +8343,16 @@ class _SvgPdf:
             out.append('Q')
             return
         pushed = False
+        saved_ctm = self.ctm
         if tr:
             tm = self.transform(tr)
             out.append('q %s cm' % ' '.join('%.6f' % v for v in tm))
             pushed = True
+            self.ctm = _svgpdf_mul(self.ctm, tm)
             if tm[0] * tm[3] - tm[1] * tm[2] < 0:
                 flip = not flip
+        if tag == 'a':
+            self.link(e)
         if tag in ('g', 'a', 'switch') or (tag == 'svg' and e is self.root):
             for c in e:
                 self.draw(out, c, st, defs, ids, flip)
@@ -8245,6 +8380,24 @@ class _SvgPdf:
             self.skipped[tag] = self.skipped.get(tag, 0) + 1
         if pushed:
             out.append('Q')
+        self.ctm = saved_ctm
+
+    def link(self, e):
+        """Lout's link source (<a href><rect/></a>) or target (<a id><rect/></a>): recorded in page space"""
+        rect = next((c for c in e if c.tag.split('}')[-1] == 'rect'), None)
+        if rect is None:
+            return
+        n = self.num
+        x, y, w, h = n(rect.get('x')), n(rect.get('y')), n(rect.get('width')), n(rect.get('height'))
+        a, b, c, d, ex, fy = self.ctm
+        pts = [(a * px + c * py + ex, b * px + d * py + fy) for px, py in ((x, y), (x + w, y), (x, y + h), (x + w, y + h))]
+        href = e.get('{http://www.w3.org/1999/xlink}href') or e.get('href')
+        if href:
+            if w > 0 and h > 0:
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                self.page_links.append((href, (min(xs), min(ys), max(xs), max(ys))))
+        elif e.get('id'):
+            self.dests[e.get('id')] = (len(self.pages), pts[0][0], pts[0][1])
 
     def page(self, svg_text):
         svg_text = re.sub(r'&nbsp;', '&#160;', svg_text)
@@ -8263,10 +8416,12 @@ class _SvgPdf:
         if len(vb) != 4 or vb[2] <= 0 or vb[3] <= 0:
             vb = [0.0, 0.0, W, H]
         sx, sy = W / vb[2], H / vb[3]
+        self.ctm = (sx, 0.0, 0.0, -sy, -vb[0] * sx, H + vb[1] * sy)
+        self.page_links = []
         out = ['%.6f 0 0 %.6f %.6f %.6f cm' % (sx, -sy, -vb[0] * sx, H + vb[1] * sy)]
         self.draw(out, root, {'fill': 'black'}, defs, ids)
         content = self.stream('', '\n'.join(out).encode('latin-1'))
-        self.pages.append((W, H, content))
+        self.pages.append((W, H, content, self.page_links))
 
     def write(self, path):
         res = '<< /Font << %s >> /XObject << %s >> /ExtGState << %s >> >>' % (
@@ -8275,10 +8430,23 @@ class _SvgPdf:
             ' '.join('/%s %d 0 R' % (n, o) for n, o in self.gstates.values()))
         pages_num = len(self.objs) + 1
         self.obj('')    # placeholder for the page tree
-        kids = []
-        for W, H, content in self.pages:
-            kids.append(self.obj('<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.3f %.3f] /Resources %s /Contents %d 0 R >>'
-                                 % (pages_num, W, H, res, content)))
+        kids = [self.obj('') for _ in self.pages]     # page objects, filled once their links are made
+        for k, (W, H, content, links) in enumerate(self.pages):
+            annots = []
+            for href, (x0, y0, x1, y1) in links:
+                box = '/Type /Annot /Subtype /Link /Rect [%.3f %.3f %.3f %.3f] /Border [0 0 0]' % (x0, y0, x1, y1)
+                if href.startswith('#'):
+                    dest = self.dests.get(href[1:])
+                    if dest is None:
+                        continue
+                    pg, dx, dy = dest
+                    annots.append(self.obj('<< %s /Dest [%d 0 R /XYZ %.3f %.3f null] >>' % (box, kids[pg], dx, dy)))
+                else:
+                    uri = href.encode('latin-1', 'replace')
+                    annots.append(self.obj('<< %s /A << /S /URI /URI %s >> >>' % (box, self.pdfstr(uri))))
+            self.objs[kids[k] - 1] = ('<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.3f %.3f] /Resources %s /Contents %d 0 R%s >>'
+                                      % (pages_num, W, H, res, content,
+                                         ' /Annots [%s]' % ' '.join('%d 0 R' % a for a in annots) if annots else '')).encode('latin-1')
         self.objs[pages_num - 1] = ('<< /Type /Pages /Kids [%s] /Count %d >>' % (' '.join('%d 0 R' % k for k in kids), len(kids))).encode('latin-1')
         cat = self.obj('<< /Type /Catalog /Pages %d 0 R >>' % pages_num)
         info = self.obj('<< /Producer (mdlout: Lout SVG pages, no Ghostscript) >>')
@@ -8491,6 +8659,7 @@ def _build_once(args) -> str | None:
         md_text = sys.stdin.read()
         input_stem = 'stdin'
     else:
+        _IMAGE_BASE[0] = str(Path(args.input).resolve().parent)
         with open(args.input, encoding='utf-8') as f:
             md_text = f.read()
         input_stem = Path(args.input).stem
@@ -8575,8 +8744,7 @@ def _build_once(args) -> str | None:
             _run_lout(lout_bin, lout_flags + ['-G'], lt_file, svg_file,
                       env=lout_env)
 
-            with open(svg_file, encoding='utf-8') as f:
-                svg = f.read()
+            svg = _read_lout_svg(svg_file)
             # --inline-raster: optionally base64-inline raster <image href>s
             # so the HTML is fully self-contained. Trigger from CLI flag or
             # `inline-raster: true` in frontmatter. Relative paths resolve
@@ -8708,7 +8876,8 @@ def _build_once(args) -> str | None:
             return out
 
         ps_file = os.path.join(tmpdir, f'{input_stem}.ps')
-        _run_lout(lout_bin, lout_flags, lt_file, ps_file)
+        if args.ps or shutil.which('ps2pdf'):     # without Ghostscript the PostScript is not needed
+            _run_lout(lout_bin, lout_flags, lt_file, ps_file)
 
         if args.ps:
             out = args.output or f'{input_stem}.ps'
@@ -8729,13 +8898,20 @@ def _build_once(args) -> str | None:
             # PDF here, in Python (_svg_pages_to_pdf: the standard PDF fonts, so nothing to embed or install).
             # Should that fail, Lout's own PDF back end (plainer: no drawings) so there is still a PDF.
             svg_pages = os.path.join(tmpdir, f'{input_stem}.pages.svg')
+            # maths (@Math, @DMath) as the PostScript route prints it, its source as text: the SVG back end would
+            # hand it to KaTeX in a browser (a <foreignObject>, which a PDF cannot hold)
+            with open(lt_file, 'rb') as f:
+                lt_bytes = f.read()
+            lt_plain = re.sub(rb'@D?Math \{ ("(?:[^"\\]|\\.)*") \}', rb'{ \1 }', lt_bytes)
+            if lt_plain != lt_bytes:
+                with open(lt_file, 'wb') as f:
+                    f.write(lt_plain)
             try:
                 _run_lout(lout_bin, lout_flags + ['-G'], lt_file, svg_pages, env=lout_env)
-                with open(svg_pages, encoding='utf-8') as f:
-                    svg_text = f.read()
+                svg_text = _read_lout_svg(svg_pages)
                 base = str(Path(args.input).resolve().parent) if args.input != '-' else os.getcwd()
                 note = _svg_pages_to_pdf(svg_text, pdf_file, base_dir=base)
-                print('ps2pdf not found: PDF drawn from Lout\'s SVG pages (standard PDF fonts; links not active)'
+                print('ps2pdf not found: PDF drawn from Lout\'s SVG pages (standard PDF fonts)'
                       + (': ' + note if note else ''), file=sys.stderr)
             except (Exception, SystemExit) as ex:   # noqa: BLE001 -- any failure: the plainer PDF instead
                 print(f'ps2pdf not found, and the SVG route failed ({ex.__class__.__name__}: {ex}): '
@@ -9430,7 +9606,8 @@ def main() -> None:
         help='Disable highlight.js syntax highlighting for fenced code '
              'blocks. With highlighting on (default), HTML-mode code blocks '
              'render as a <pre><code class="language-XYZ"> the browser '
-             'colourises via the highlight.js CDN.',
+             'colourises with a local highlight.js (the CDN only with '
+             '--external-assets).',
     )
     parser.add_argument(
         '--no-a11y', action='store_true',
