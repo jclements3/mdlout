@@ -601,6 +601,9 @@ def _convert_inline_inner(text: str) -> str:
         if url.strip().startswith('#'):
             # a place in this document (a Word table of contents): its text; a footnote saying "#scope" helps nobody
             return _ph_put(link_text)
+        if _IN_TABLE_CELL[0]:
+            # a footnote cannot leave a table (Lout: "object too high for 0.0c space"): the address after the text
+            return _ph_put(f'{link_text} ({{ @F {{ {_breakable(lout_escape(url))} }} }})')
         return _ph_put(f'{link_text} @FootNote {{ @F {{ {lout_escape(url)} }} }}')
     result = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', _link_repl, result)
 
@@ -1228,7 +1231,8 @@ class _HtmlTableReader(_html_parser.HTMLParser):
 
     def _brk(self) -> None:
         if self.cell is not None and self.cell and not ''.join(self.cell).rstrip().endswith('<br>'):
-            if ''.join(self.cell).strip():
+            # a list item's own paragraph (<li><p>text</p>) stays on its bullet's line
+            if ''.join(self.cell).strip() and not ''.join(self.cell).rstrip(' ').endswith('\u2022'):
                 self.cell.append('<br>')
 
     def handle_starttag(self, tag, attrs):
@@ -2822,6 +2826,10 @@ def _table_height_pt(rows: list[list[str]], num_cols: int, widths: list[float], 
     return total
 
 
+_CELL_STRUT = '{ @VStrut above { 0.45v } below { 0.45v } {} }'
+_IN_TABLE_CELL = [False]     # convert_inline is converting a table cell's text
+
+
 def _table_to_lout(block: Block) -> str:
     if not block.rows:
         return ''
@@ -2855,7 +2863,16 @@ def _table_to_lout(block: Block) -> str:
         bold = has_header and ri == 0
         cells = []
         for ci in range(num_cols):
-            val = convert_inline(padded[ci])
+            _IN_TABLE_CELL[0] = True
+            try:
+                val = convert_inline(padded[ci])
+            finally:
+                _IN_TABLE_CELL[0] = False
+            if ' @LLP\n' in val:
+                # a cell's lines (<br>, list items): a cell is no galley, so after a line that wraps the next would be
+                # set close under it (mark-to-mark from the wrapped line's first row); a strut at each line's end and
+                # start keeps the line spacing
+                val = val.replace(' @LLP\n', f' &0iu {_CELL_STRUT} @LLP\n{_CELL_STRUT} &0iu ')
             if bold:
                 val = f'@B {{ {val} }}'
             cells.append(f'{cols[ci]} {{ {val} }}')
