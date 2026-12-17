@@ -2143,6 +2143,14 @@ def _mm_colour(v: str | None) -> str | None:
     return 'rgb %.3f %.3f %.3f' % (r, g, b)
 
 
+def _mm_tint(c: str | None, k: float) -> str | None:
+    """a Lout colour mixed with white (k of white): a background behind lines and text"""
+    if not c:
+        return c
+    r, g, b = (float(x) for x in c.split()[1:4])
+    return 'rgb %.3f %.3f %.3f' % tuple(v + (1 - v) * k for v in (r, g, b))
+
+
 def _mm_px(v: str | None, default: float) -> float:
     """a CSS width such as 2px as cm (a pixel drawn as 0.75 point)"""
     m = re.match(r'\s*([\d.]+)\s*(px)?', v or '')
@@ -2503,8 +2511,22 @@ class _MMCanvas:
     def line(self, pts, head=None, tail=None, dash=None, width=0.026, colour=None, z=1, arrow=(0.24, 0.17)):
         """a polyline; head / tail: None, 'solid', 'open', 'circle' or 'cross' at its last / first point"""
         pts = [p for i, p in enumerate(pts) if i == 0 or abs(p[0] - pts[i - 1][0]) + abs(p[1] - pts[i - 1][1]) > 1e-4]
-        if len(pts) >= 2:
-            self.items.append((z, len(self.items), 'line', (pts, head, tail, dash, width, colour, arrow)))
+        if len(pts) < 2:
+            return
+        for end, (p, q) in (('head', (pts[-1], pts[-2])), ('tail', (pts[0], pts[1]))):
+            if (head if end == 'head' else tail) == 'cross':   # an X across the line near its end
+                L = _mmath.hypot(p[0] - q[0], p[1] - q[1]) or 1
+                ux, uy = (p[0] - q[0]) / L, (p[1] - q[1]) / L
+                cx, cy = p[0] - ux * 0.14, p[1] - uy * 0.14
+                for sx in (1, -1):
+                    dx, dy = (ux + sx * -uy) * 0.1, (uy + sx * ux) * 0.1
+                    self.items.append((z, len(self.items), 'line', ([(cx - dx, cy - dy), (cx + dx, cy + dy)],
+                                                                     None, None, None, max(width, 0.03), colour, arrow)))
+                if end == 'head':
+                    head = None
+                else:
+                    tail = None
+        self.items.append((z, len(self.items), 'line', (pts, head, tail, dash, width, colour, arrow)))
 
     def curve(self, p0, p1, p2, p3, head=None, tail=None, dash=None, width=0.026, colour=None, z=1, arrow=(0.24, 0.17)):
         self.items.append((z, len(self.items), 'curve', ((p0, p1, p2, p3), head, tail, dash, width, colour, arrow)))
@@ -3486,6 +3508,377 @@ def _mm_flowchart(src: str):
         _b, W2, H2 = cv2.lout()
         if min(1.0, _MM_ROOM_W / W2, _MM_ROOM_H / H2) > 1.3 * f:
             return cv2
+    return cv
+
+
+
+# --- sequence diagrams -------------------------------------------------------------------------------------------
+
+_MM_NOTE_FILL = 'rgb 1.0 0.976 0.835'
+_MM_NOTE_LINE = 'rgb 0.78 0.72 0.42'
+
+
+def _mm_body_lines(src: str) -> list:
+    """the statements of a diagram after its first line (front matter, directives and comments dropped)"""
+    text = re.sub(r'\A\s*---\n.*?\n---[ \t]*\n', '', src.replace('\r', ''), flags=re.S)
+    text = re.sub(r'%%\{.*?\}%%', '', text, flags=re.S)
+    out = []
+    for l in text.split('\n'):
+        s = l.strip()
+        if not s or s.startswith('%%'):
+            continue
+        out.append(s)
+    return out[1:]
+
+
+def _mm_title(src: str) -> str:
+    m = re.match(r'\A\s*---\n(.*?)\n---', src.replace('\r', ''), flags=re.S)
+    if m:
+        t = re.search(r'^\s*title\s*:\s*(.+?)\s*$', m.group(1), re.M)
+        if t:
+            return _mm_text(t.group(1))
+    return ''
+
+
+def _mm_add_title(cv, title: str):
+    """a diagram's title, centred above it"""
+    if not title:
+        return
+    x0, y0, x1, _y1 = cv.bbox()
+    lines = _mm_label_lines(title, 60)
+    _tw, th = _mm_text_size(lines, 11, True)
+    cv.text((x0 + x1) / 2, y0 - 0.3 - th / 2, lines, 11, bold=True)
+
+
+def _mm_actor(cv, cx, top, colour=None):
+    """a stick figure 1.1cm high from top, centred at cx"""
+    c = colour or _MM_NODE_LINE
+    cv.shape('circle', cx, top + 0.15, 0.3, 0.3, _MM_NODE_FILL, c, 0.026)
+    cv.line([(cx, top + 0.3), (cx, top + 0.72)], colour=c, z=2)
+    cv.line([(cx - 0.3, top + 0.45), (cx + 0.3, top + 0.45)], colour=c, z=2)
+    cv.line([(cx - 0.25, top + 1.05), (cx, top + 0.72), (cx + 0.25, top + 1.05)], colour=c, z=2)
+
+
+def _mm_sequencediagram(src: str):
+    body = _mm_body_lines(src)
+    parts, order = {}, []                            # id -> {label, actor}
+    boxes = []                                       # participant groups: title, fill, members
+    events = []
+    title = _mm_title(src)
+    cur_box = None
+    open_blocks = 0
+
+    def part(pid, label=None, actor=False):
+        pid = pid.strip()
+        if pid not in parts:
+            parts[pid] = {'label': pid, 'actor': actor}
+            order.append(pid)
+            if cur_box is not None:
+                cur_box['members'].append(pid)
+        if label is not None:
+            parts[pid]['label'] = label
+        if actor:
+            parts[pid]['actor'] = True
+        return pid
+    arrows = ('<<-->>', '<<->>', '-->>', '->>', '--x', '-x', '--)', '-)', '-->', '->')
+    msg_re = re.compile(r'^(.+?)\s*(' + '|'.join(re.escape(a) for a in arrows) + r')\s*([+-]?)\s*([^:]+?)\s*(?::(.*))?$')
+    for st in body:
+        low = st.lower()
+        m = re.match(r'(?:create\s+)?(participant|actor)\s+(.+?)(?:\s+as\s+(.+))?$', st, re.I)
+        if m:
+            pid = re.sub(r'@\{.*\}$', '', m.group(2)).strip()
+            part(pid, _mm_text(m.group(3)) if m.group(3) else None, m.group(1).lower() == 'actor')
+            continue
+        if low.startswith('box') and (low == 'box' or low[3] in ' \t'):
+            rest = st[3:].strip()
+            fill = None
+            cm = re.match(r'(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8}\b|[A-Za-z]+)\s*(.*)$', rest)
+            if cm and _mm_colour(cm.group(1)) is not None or (cm and cm.group(1).lower() == 'transparent'):
+                fill, rest = _mm_tint(_mm_colour(cm.group(1)), 0.75), cm.group(2)
+            cur_box = {'title': _mm_text(rest), 'fill': fill, 'members': []}
+            boxes.append(cur_box)
+            continue
+        if low == 'end' and cur_box is not None and open_blocks == 0:
+            cur_box = None
+            continue
+        if low.startswith(('title', 'acctitle', 'accdescr')):
+            if low.startswith('title'):
+                title = _mm_text(st[5:].lstrip(' :'))
+            continue
+        if low.startswith('autonumber'):
+            events.append(('auto',))
+            continue
+        if low.startswith(('activate ', 'deactivate ')):
+            w, p = st.split(None, 1)
+            events.append(('act' if w.lower() == 'activate' else 'deact', part(p)))
+            continue
+        if low.startswith('destroy '):
+            continue
+        m = re.match(r'note\s+(left of|right of|over)\s+([^:]+?)\s*:\s*(.*)$', st, re.I)
+        if m:
+            ps = [part(p) for p in m.group(2).split(',')]
+            events.append(('note', m.group(1).lower().split()[0], ps, _mm_text(m.group(3))))
+            continue
+        m = re.match(r'(loop|alt|opt|par|par_over|critical|break|rect)\b\s*(.*)$', st, re.I)
+        if m:
+            events.append(('block', m.group(1).lower(), _mm_text(m.group(2))))
+            open_blocks += 1
+            continue
+        m = re.match(r'(else|and|option)\b\s*(.*)$', st, re.I)
+        if m:
+            events.append(('else', m.group(1).lower(), _mm_text(m.group(2))))
+            continue
+        if low == 'end':
+            events.append(('end',))
+            open_blocks = max(0, open_blocks - 1)
+            continue
+        m = msg_re.match(st)
+        if m:
+            a, arrow, sign, b, text = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5) or ''
+            a, b = part(a), part(b)
+            events.append(('msg', a, b, _mm_text(text), arrow, sign))
+    if not order:
+        return None
+    col = {p: i for i, p in enumerate(order)}
+    PT, MPT = _MM_TEXT_PT, 9.5
+    # the heads: boxes, or stick figures with the name below
+    head = {}
+    for p in order:
+        lines = _mm_label_lines(parts[p]['label'], 24)
+        tw, th = _mm_text_size(lines, PT)
+        if parts[p]['actor']:
+            head[p] = (lines, max(tw, 1.0), 1.15 + th + 0.08, tw, th)
+        else:
+            head[p] = (lines, max(tw + 0.7, 2.0), max(th + 0.45, 0.9), tw, th)
+    head_h = max(h[2] for h in head.values())
+    # the room between the lifelines: for each message, note and self message, as the text needs
+    n = len(order)
+    need = []                                        # (i, j, distance between their centres)
+    for i in range(n - 1):
+        need.append((i, i + 1, (head[order[i]][1] + head[order[i + 1]][1]) / 2 + 0.5))
+    num = False
+    for e in events:
+        if e[0] == 'auto':
+            num = True
+        if e[0] == 'msg':
+            lines = _mm_label_lines(e[3], 40)
+            tw = _mm_text_size(lines, MPT)[0] + (0.5 if num else 0)
+            i, j = sorted((col[e[1]], col[e[2]]))
+            if i == j:
+                if i + 1 < n:
+                    need.append((i, i + 1, tw + 1.0))
+            else:
+                need.append((i, j, tw + 0.8))
+        elif e[0] == 'note':
+            lines = _mm_label_lines(e[3], 30)
+            tw = _mm_text_size(lines, 9)[0] + 0.4
+            i = col[e[2][0]]
+            if e[1] == 'right' and i + 1 < n:
+                need.append((i, i + 1, tw + 0.5))
+            elif e[1] == 'left' and i > 0:
+                need.append((i - 1, i, tw + 0.5))
+            elif e[1] == 'over' and len(e[2]) == 1:
+                if i + 1 < n:
+                    need.append((i, i + 1, tw / 2 + head[order[i + 1]][1] / 2 + 0.2))
+                if i > 0:
+                    need.append((i - 1, i, tw / 2 + head[order[i - 1]][1] / 2 + 0.2))
+    gap = [0.0] * max(0, n - 1)
+    for i, j, d in sorted(need, key=lambda t: t[1] - t[0]):
+        have = sum(gap[i:j])
+        if have < d:
+            for k in range(i, j):
+                gap[k] += (d - have) / (j - i)
+    xs = [0.0]
+    for g in gap:
+        xs.append(xs[-1] + g)
+    X = {p: xs[col[p]] for p in order}
+    cv = _MMCanvas()
+    box_top = 0.0
+    if any(b['title'] for b in boxes):
+        box_top = 0.5
+    y = box_top
+    # play the events down the page
+    acts = {p: [] for p in order}                   # open activations: start y
+    act_bars = []                                    # (participant, depth, y0, y1)
+    frames = []                                      # open blocks
+    done_frames = []
+    rects = []
+    number = 0
+    y = box_top + head_h + 0.55
+
+    def act_off(p, toward):
+        d = len(acts[p])
+        if not d:
+            return 0.0
+        return (0.13 + 0.12 * (d - 1)) * (1 if toward > X[p] else -1)
+
+    def touch(*cols):
+        for f in frames:
+            f['cols'].update(cols)
+
+    for e in events:
+        if e[0] == 'auto':
+            num = True
+        elif e[0] == 'msg':
+            _k, a, b, text, arrow, sign = e
+            lines = _mm_label_lines(text, 40) if text.strip() else []
+            _tw, th = _mm_text_size(lines, MPT) if lines else (0, 0)
+            dashed = arrow.startswith('--') or arrow.startswith('<<--')
+            headk = {'>>': 'solid', 'x': 'cross', ')': 'open', '>': None}
+            end = arrow.lstrip('<').lstrip('-')
+            hk = headk.get(end, 'solid')
+            tail = 'solid' if arrow.startswith('<<') else None
+            touch(col[a], col[b])
+            if num:
+                number += 1
+            if a == b:
+                if sign == '+':
+                    acts[b].append(y)
+                x = X[a] + act_off(a, X[a] + 1)
+                top = y + th + 0.1
+                for f in frames:
+                    f['self'] = max(f.get('self', 0), X[a] + 0.6 + _tw)
+                cv.line([(x, top), (x + 0.6, top), (x + 0.6, top + 0.45), (x + 0.05, top + 0.45)], head=hk,
+                        dash='dashed' if dashed else None, colour=_MM_INK)
+                if lines:
+                    cv.text(x + 0.12, y + th / 2, lines, MPT, align='l')
+                y = top + 0.75
+            else:
+                if sign == '+':
+                    acts[b].append(y + th + 0.15)
+                ya = y + th + 0.15
+                xa = X[a] + act_off(a, X[b])
+                xb = X[b] + act_off(b, X[a])
+                cv.line([(xa, ya), (xb, ya)], head=hk, tail=tail, dash='dashed' if dashed else None, colour=_MM_INK)
+                if lines:
+                    cv.text((X[a] + X[b]) / 2, y + th / 2, lines, MPT)
+                if num:
+                    cv.shape('circle', xa, ya, 0.34, 0.34, _MM_INK, _MM_INK, 0.02, z=6)
+                    cv.text(xa, ya, [str(number)], 7, bold=True, colour='rgb 1 1 1', z=7)
+                y = ya + 0.5
+            if sign == '-' and acts[a]:
+                act_bars.append((a, len(acts[a]), acts[a].pop(), y - 0.35))
+        elif e[0] == 'act':
+            acts[e[1]].append(y - 0.3)
+        elif e[0] == 'deact':
+            if acts[e[1]]:
+                act_bars.append((e[1], len(acts[e[1]]), acts[e[1]].pop(), y - 0.3))
+        elif e[0] == 'note':
+            _k, where, ps, text = e
+            lines = _mm_label_lines(text, 30)
+            tw, th = _mm_text_size(lines, 9)
+            w, h = tw + 0.4, th + 0.3
+            i = col[ps[0]]
+            if where == 'right':
+                cx = X[ps[0]] + 0.25 + w / 2
+            elif where == 'left':
+                cx = X[ps[0]] - 0.25 - w / 2
+            else:
+                xa, xb = X[ps[0]], X[ps[-1]]
+                if len(ps) > 1:
+                    w = max(w, abs(xb - xa) + 1.0)
+                cx = (xa + xb) / 2
+            touch(*[col[p] for p in ps])
+            for f in frames:
+                f['xmin'] = min(f.get('xmin', 1e9), cx - w / 2)
+                f['xmax'] = max(f.get('xmax', -1e9), cx + w / 2)
+            cv.shape('folded', cx, y + h / 2, w, h, _MM_NOTE_FILL, _MM_NOTE_LINE, 0.022, z=3)
+            cv.text(cx, y + h / 2, lines, 9, z=5)
+            y += h + 0.35
+        elif e[0] == 'block':
+            _k, kind, text = e
+            f = {'kind': kind, 'text': text, 'y0': y, 'cols': set(), 'seps': [], 'depth': len(frames)}
+            frames.append(f)
+            if kind == 'rect':
+                y += 0.2
+            else:
+                lines = _mm_label_lines('[%s]' % text, 50) if text.strip() else []
+                th = _mm_text_size(lines, 9)[1] if lines else 0.3
+                f['label'] = lines
+                y += max(0.55, th + 0.25) + 0.25
+        elif e[0] == 'else':
+            if frames:
+                f = frames[-1]
+                lines = _mm_label_lines('[%s]' % e[2], 50) if e[2].strip() else []
+                f['seps'].append((y, lines))
+                th = _mm_text_size(lines, 9)[1] if lines else 0
+                y += th + 0.35
+        elif e[0] == 'end':
+            if frames:
+                f = frames.pop()
+                f['y1'] = y + 0.05
+                done_frames.append(f)
+                for g in frames:
+                    g['cols'].update(f['cols'])
+                    if 'xmin' in f:
+                        g['xmin'] = min(g.get('xmin', 1e9), f['xmin'])
+                        g['xmax'] = max(g.get('xmax', -1e9), f['xmax'])
+                    if 'self' in f:
+                        g['self'] = max(g.get('self', 0), f['self'])
+                y += 0.3
+    for f in frames:                                  # a block left open: closed at the foot
+        f['y1'] = y
+        done_frames.append(f)
+    for p in order:
+        while acts[p]:
+            act_bars.append((p, len(acts[p]), acts[p].pop(), y - 0.2))
+    y_end = y + 0.1
+    # the frames of the blocks (loop, alt, ...), widest first; nested ones inside their parents' sides
+    maxd = max([f['depth'] for f in done_frames] or [0])
+    for f in sorted(done_frames, key=lambda f: f['depth']):
+        cols = f['cols'] or {0}
+        inset = 0.55 + 0.16 * (maxd - f['depth'])
+        x0 = min(xs[c] for c in cols) - inset
+        x1 = max(xs[c] for c in cols) + inset
+        if 'xmin' in f:
+            x0, x1 = min(x0, f['xmin'] - 0.15), max(x1, f['xmax'] + 0.15)
+        if 'self' in f:
+            x1 = max(x1, f['self'] + 0.2)
+        if f['kind'] == 'rect':
+            fill = _mm_colour(f['text']) or 'rgb 0.93 0.95 0.98'
+            cv.shape('rect', (x0 + x1) / 2, (f['y0'] + f['y1']) / 2, x1 - x0, f['y1'] - f['y0'], fill, fill, 0.01, z=-1)
+            continue
+        cv.shape('rect', (x0 + x1) / 2, (f['y0'] + f['y1']) / 2, x1 - x0, f['y1'] - f['y0'], None, _MM_FRAME_LINE, 0.022, z=0)
+        kw = _mm_w(f['kind'], 8.5, True) + 0.3
+        cv.shape('folded', x0 + kw / 2, f['y0'] + 0.24, kw, 0.48, 'rgb 0.90 0.92 0.96', _MM_FRAME_LINE, 0.022, z=0)
+        cv.text(x0 + kw / 2, f['y0'] + 0.24, [f['kind']], 8.5, bold=True, colour='rgb 0.22 0.25 0.32', z=5)
+        if f.get('label'):
+            cv.text(x0 + kw + 0.2, f['y0'] + 0.24 + (_mm_text_size(f['label'], 9)[1] - 0.32) / 2, f['label'], 9,
+                    align='l', z=5)
+        for sy, lines in f['seps']:
+            cv.line([(x0, sy), (x1, sy)], dash='dashed', colour=_MM_FRAME_LINE, width=0.022, z=0)
+            if lines:
+                cv.text(x0 + 0.2, sy + 0.1 + _mm_text_size(lines, 9)[1] / 2, lines, 9, align='l', z=5)
+    # participant groups (box ... end): a frame behind their heads and lifelines
+    for b in boxes:
+        if not b['members']:
+            continue
+        x0 = min(X[p] - head[p][1] / 2 for p in b['members']) - 0.25
+        x1 = max(X[p] + head[p][1] / 2 for p in b['members']) + 0.25
+        y0, y1 = 0.0, y_end + head_h + 0.2
+        cv.shape('rect', (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0, b['fill'] or 'rgb 0.96 0.965 0.975',
+                 _MM_FRAME_LINE, 0.02, z=-2)
+        if b['title']:
+            lines = _mm_label_lines(b['title'], 40)
+            cv.text((x0 + x1) / 2, 0.25, lines, 9, bold=True, colour='rgb 0.22 0.25 0.32', z=5)
+    # lifelines, activation bars, and the heads at the top and the foot
+    for p in order:
+        cv.line([(X[p], box_top + head_h), (X[p], y_end)], dash='dashed', colour='rgb 0.55 0.58 0.65', width=0.02, z=-1)
+    for p, depth, y0, y1 in act_bars:
+        x = X[p] + 0.12 * (depth - 1)
+        cv.shape('rect', x, (y0 + y1) / 2, 0.24, max(0.2, y1 - y0), 'rgb 0.93 0.93 0.95', _MM_NODE_LINE, 0.022, z=0)
+    for top in (box_top, y_end):
+        for p in order:
+            lines, w, h, tw, th = head[p]
+            if parts[p]['actor']:
+                t = top + (head_h - h) if top == box_top else top
+                _mm_actor(cv, X[p], t)
+                cv.text(X[p], t + 1.15 + th / 2, lines, PT)
+            else:
+                t = top + (head_h - h) if top == box_top else top
+                cv.shape('rect', X[p], t + h / 2, w, h, _MM_NODE_FILL, _MM_NODE_LINE, 0.026, z=2)
+                cv.text(X[p], t + h / 2, lines, PT)
+    _mm_add_title(cv, title)
     return cv
 
 
