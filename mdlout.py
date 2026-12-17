@@ -64,6 +64,12 @@ def lout_escape(text: str) -> str:
 _LONG_WORD = re.compile(r'\S{31,}')
 
 
+def _breakable_url(escaped: str) -> str:
+    """An address (escaped for Lout) may break after each / _ - . ? = , and &: one longer than its column (a
+    SharePoint path of underscores) was printed over the text beside it."""
+    return re.sub(r'("/"|"&"|[_.?=,-])(?=\S)', r'\1 &0p ', escaped)
+
+
 def _breakable(escaped: str) -> str:
     """A long word (a bare address, a path) may break after each slash: Lout cannot break a word, and one wider than
     the column is squeezed until its letters print over the text beside it. Only the escaped text's own slashes
@@ -631,9 +637,11 @@ def _convert_inline_inner(text: str) -> str:
             # a place in this document (a Word table of contents): its text; a footnote saying "#scope" helps nobody
             return _ph_put(link_text)
         if _IN_TABLE_CELL[0]:
-            # a footnote cannot leave a table (Lout: "object too high for 0.0c space"): the address after the text
-            return _ph_put(f'{link_text} ({{ @F {{ {_breakable(lout_escape(url))} }} }})')
-        return _ph_put(f'{link_text} @FootNote {{ @F {{ {lout_escape(url)} }} }}')
+            # a footnote cannot leave a table (Lout: "object too high for 0.0c space"), and an address in a narrow
+            # column is squeezed over its neighbours: the text with a number, the addresses listed under the table
+            _TABLE_LINKS.append(url)
+            return _ph_put(f'{link_text} [{len(_TABLE_LINKS)}]')
+        return _ph_put(f'{link_text} @FootNote {{ @F {{ {_breakable_url(lout_escape(url))} }} }}')
     result = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', _link_repl, result)
 
     # Phase 2: Convert formatting spans (extract into placeholders so the
@@ -2864,9 +2872,20 @@ def _table_height_pt(rows: list[list[str]], num_cols: int, widths: list[float], 
 
 _CELL_STRUT = '{ @VStrut above { 0.45v } below { 0.45v } {} }'
 _IN_TABLE_CELL = [False]     # convert_inline is converting a table cell's text
+_TABLE_LINKS: list = []      # the addresses of the links in the table being converted, in order
 
 
 def _table_to_lout(block: Block) -> str:
+    _TABLE_LINKS.clear()
+    out = _table_to_lout_body(block)
+    if out and _TABLE_LINKS:
+        notes = ' @LLP\n'.join(f'[{k}]~~{{ @F {{ {_breakable_url(lout_escape(u))} }} }}' for k, u in enumerate(_TABLE_LINKS, 1))
+        out += f'\n@DP\n{{ -1p }} @Font {{ {{ ragged nohyphen }} @Break {{ {notes} }} }}'
+    _TABLE_LINKS.clear()
+    return out
+
+
+def _table_to_lout_body(block: Block) -> str:
     if not block.rows:
         return ''
     num_cols = max(len(row) for row in block.rows)
