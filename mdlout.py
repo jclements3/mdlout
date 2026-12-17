@@ -763,6 +763,18 @@ def _is_grid_table_line(line: str) -> bool:
     return bool(_GRID_TABLE_BORDER_RE.match(s)) or (s.startswith('|') and s.endswith('|'))
 
 
+def _converted_math(m: re.Match) -> str:
+    """pandoc's gfm math $`x`$: as $x$ when it is maths; as its text when it is words a Word equation was used to set
+    (a list of CCIs stacked in an array: "\\begin{array}{r} CCI000011,CCI002121, \\\\ CCI003617 \\end{array}")"""
+    x = m.group(1)
+    plain = re.sub(r'\\(?:begin|end)\{array\}(?:\{[^}]*\})?|\\\\|\\[,;: ]', ' ', x)
+    if re.fullmatch(r'[A-Za-z0-9,.;:()/\-\s]*[A-Za-z][A-Za-z0-9,.;:()/\-\s]*', plain) and re.search(r'[A-Za-z]{2}', plain):
+        return re.sub(r'\s+', ' ', plain).strip()
+    if '\n' in x:
+        return m.group(0)
+    return '$' + x + '$'
+
+
 def _clean_converted_markdown(text: str) -> str:
     """What converters (pandoc from Word) leave in Markdown that is not for the reader, outside code: HTML comments,
     anchor spans and other span/u/font/div tags (their text kept), pictures given as <img> tags (a picture of a file
@@ -781,7 +793,7 @@ def _clean_converted_markdown(text: str) -> str:
         t = re.sub(r'<img\b[^>]*?\balt="([^"]*)"[^>]*>', r'\1', t, flags=re.S | re.I)
         t = re.sub(r'<img\b[^>]*>', '', t, flags=re.S | re.I)
         t = re.sub(r'</?(?:span|u|font|ins|mark|div)\b[^>]*>', '', t, flags=re.I)
-        t = re.sub(r'\$`([^`\n]+)`\$', r'$\1$', t)
+        t = re.sub(r'\$`([^`]+)`\$', _converted_math, t)
         prev = None
         while prev != t:
             prev = t
@@ -893,7 +905,8 @@ def parse_markdown(text: str) -> list[Block]:
             continue
         m = _HEADING_RE.match(stripped)
         if m:
-            text = re.sub(r'^(?:\*{1,3}\s*\*{1,3}\s*)+|(?:\s*\*{1,3}\s*\*{1,3})+$', '', m.group(2)).strip()
+            # (empty pairs only: "* *" or "****"; the "**" that opens "**3.0 Title**n" is bold, and stays)
+            text = re.sub(r'^(?:\*{1,3}\s+\*{1,3}\s*|\*{4,6}\s*)+|(?:\s*\*{1,3}\s+\*{1,3}|\s*\*{4,6})+$', '', m.group(2)).strip()
             if re.search(r'\w', text):
                 blocks.append(Block(type=BlockType.HEADING, level=len(m.group(1)), content=text))
             i += 1
@@ -1296,7 +1309,8 @@ class _HtmlTableReader(_html_parser.HTMLParser):
             text = re.sub(r'\s+', ' ', ''.join(self.cell))
             text = re.sub(r'\s*<br>\s*', '<br>', text)
             text = re.sub(r'^(<br>)+|(<br>)+$', '', text).strip()
-            text = re.sub(r'\*\*\s*\*\*', '', text).replace('|', '\\|')
+            # one bold run closed and the next opened ("**a** **b**", "**C****I**"): joined, the space between kept
+            text = re.sub(r'\*\*(\s*)\*\*', lambda m: ' ' if m.group(1) else '', text).replace('|', '\\|')
             if self.rows:
                 col = len(self.rows[-1])
                 self.rows[-1].append(text)
@@ -1945,14 +1959,15 @@ def _generate_slides_body(blocks: list[Block]) -> list[str]:
 # A heading that carries its own number ("1.2 Scope", "A.3 Terms", "4. Results"): Lout measures a word to its last
 # glyph's ink, so after a digit with a wide right side bearing (Helvetica's "1") the word space all but vanishes
 # ("1.1Purpose"). The number and the title are set apart by a fixed half-em gap instead.
-_HEADING_NUMBER = re.compile(r'^((?:[A-Z]\.)?\d+(?:\.\d+)*\.?)\s+(\S.*)$')
+_HEADING_NUMBER = re.compile(r'^(\*{0,3})((?:[A-Z]\.)?\d+(?:\.\d+)*\.?)\s+(\S.*)$')
 
 
 def _heading_inline(content: str) -> str:
+    # a bold or italic run that opens before the number ("**3.0 Title**") is moved past it, onto the title
     m = _HEADING_NUMBER.match(content.strip())
     if not m:
         return convert_inline(content)
-    return f'{convert_inline(m.group(1))} &0.5f {convert_inline(m.group(2))}'
+    return f'{convert_inline(m.group(2))} &0.5f {convert_inline(m.group(1) + m.group(3))}'
 
 
 # ---------------------------------------------------------------------------
