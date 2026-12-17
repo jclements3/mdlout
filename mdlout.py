@@ -3409,6 +3409,9 @@ def _mm_draw_layered(cv, nodes, order, edges, groups, node_group, direction, gre
         if ll:
             tw, th = _mm_text_size(ll, _MM_LABEL_PT)
             lsize = (tw + 0.12, th + 0.12)
+        if e.get('room'):                             # more room between the ranks (words at the line's ends)
+            lw, lh = lsize or (0.1, 0.1)
+            lsize = (lw + e['room'], lh) if horiz else (lw, lh + e['room'])
         if e['a'] == e['b'] and e['a'] in sizes:
             loops[e['a']] = 0.8 + ((lsize[0] if not horiz else lsize[1]) + 0.1 if lsize else 0)
             if ll:
@@ -4387,6 +4390,413 @@ def _mm_gantt(src: str):
         cv.shape('round', (xa + xb) / 2, cy, max(0.08, xb - xa), h - 0.18, fill, stroke, 0.02, z=2, radius=0.06)
     _mm_add_title(cv, title)
     return cv
+
+
+
+# --- class and ER diagrams ----------------------------------------------------------------------------------------
+
+def _mm_poly(cv, pts, fill, stroke, width=0.022, z=3):
+    """a closed polygon through page points"""
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    w, h = max(x1 - x0, 0.01), max(y1 - y0, 0.01)
+    rel = [(x - x0, y1 - y) for x, y in pts] + [(pts[0][0] - x0, y1 - pts[0][1])]
+    cv.items.append((z, len(cv.items), 'shape', ('pie', (x0 + x1) / 2, (y0 + y1) / 2, w, h, fill, stroke, width,
+                                                  False, rel)))
+
+
+def _mm_end_marker(cv, p, q, kind, colour=None):
+    """a marker at p of the line from q: returns the point the line should stop at"""
+    L = _mmath.hypot(p[0] - q[0], p[1] - q[1]) or 1
+    ux, uy = (p[0] - q[0]) / L, (p[1] - q[1]) / L        # towards p
+    nx, ny = -uy, ux
+    c = colour or _MM_INK
+
+    def at(a, b):                                     # a back along the line, b across it
+        return (p[0] - ux * a + nx * b, p[1] - uy * a + ny * b)
+    if kind == 'triangle':
+        _mm_poly(cv, [p, at(0.3, 0.17), at(0.3, -0.17)], 'rgb 1 1 1', c, 0.022)
+        return at(0.3, 0)
+    if kind in ('diamond', 'odiamond'):
+        _mm_poly(cv, [p, at(0.2, 0.11), at(0.4, 0), at(0.2, -0.11)], c if kind == 'diamond' else 'rgb 1 1 1', c, 0.022)
+        return at(0.4, 0)
+    if kind == 'vee':
+        cv.line([at(0.26, 0.13), p, at(0.26, -0.13)], colour=c, width=0.026, z=3)
+        return p
+    if kind == 'lollipop':
+        cv.shape('circle', *at(0.12, 0), 0.24, 0.24, 'rgb 1 1 1', c, 0.022, z=3)
+        return at(0.24, 0)
+    # crow's foot ends (ER): '1' one, '01' zero or one, '1n' one or more, '0n' zero or more
+    if kind in ('1', '01', '1n', '0n'):
+        if kind in ('1n', '0n'):
+            cv.line([at(0.3, 0), at(0, 0.15)], colour=c, width=0.026, z=3)
+            cv.line([at(0.3, 0), at(0, -0.15)], colour=c, width=0.026, z=3)
+        else:
+            cv.line([at(0.14, 0.13), at(0.14, -0.13)], colour=c, width=0.026, z=3)
+        if kind in ('1', '1n'):
+            cv.line([at(0.38, 0.13), at(0.38, -0.13)], colour=c, width=0.026, z=3)
+        else:
+            cv.shape('circle', *at(0.47, 0), 0.18, 0.18, 'rgb 1 1 1', c, 0.022, z=3)
+        return p
+    return p
+
+
+def _mm_classdiagram(src: str):
+    body = _mm_body_lines(src)
+    classes, order, rels, notes = {}, [], [], []
+    styles, cdefs, direction = {}, {}, 'TD'
+    groups, node_group, ns = {}, {}, [None]
+
+    def cls(name):
+        name = name.strip()
+        m = re.match(r'(.*?):::\s*([\w-]+)$', name)
+        if m:
+            name = m.group(1).strip()
+            styles.setdefault(name, []).append(m.group(2))
+        generic = ''
+        g = re.match(r'(.*?)~(.+)~$', name)
+        if g:
+            name, generic = g.group(1), g.group(2)
+        name = name.strip('`" ')
+        if name not in classes:
+            classes[name] = {'attrs': [], 'methods': [], 'ann': [], 'generic': '', 'label': name}
+            order.append(name)
+            if ns[-1]:
+                node_group[name] = ns[-1]
+        if generic:
+            classes[name]['generic'] = generic
+        return name
+
+    def member(c, text):
+        text = text.strip().rstrip(';')
+        if not text:
+            return
+        m = re.match(r'<<(.+)>>$', text)
+        if m:
+            classes[c]['ann'].append(m.group(1))
+            return
+        text = text.replace('~', '<', 1).replace('~', '>', 1) if text.count('~') >= 2 else text
+        (classes[c]['methods'] if '(' in text else classes[c]['attrs']).append(text)
+    rel_re = re.compile(r'^(\S+?)\s*(?:"([^"]*)"\s*)?(<\|--|\*--|o--|<--|--\|>|--\*|--o|-->|<\.\.|\.\.\|>|\.\.>|<\|\.\.|'
+                        r'\(\)--|--\(\)|--|\.\.)\s*(?:"([^"]*)"\s*)?(\S+?)\s*(?::\s*(.*))?$')
+    i = 0
+    while i < len(body):
+        st = body[i]
+        i += 1
+        low = st.lower()
+        if low.startswith('direction '):
+            d = st.split()[1].upper()
+            direction = {'TB': 'TD'}.get(d, d)
+            continue
+        if low.startswith(('acctitle', 'accdescr', 'title', 'callback', 'link ', 'click ', 'cssclass')):
+            if low.startswith('cssclass'):
+                m = re.match(r'cssClass\s+"([^"]+)"\s+(\S+)', st, re.I)
+                if m:
+                    for n in m.group(1).split(','):
+                        styles.setdefault(cls(n), []).append(m.group(2))
+            continue
+        if low.startswith('classdef '):
+            p = st.split(None, 2)
+            if len(p) == 3:
+                for c in p[1].split(','):
+                    cdefs[c] = _mm_style(p[2])
+            continue
+        if low.startswith('style '):
+            p = st.split(None, 2)
+            if len(p) == 3:
+                styles.setdefault(cls(p[1]), []).append(_mm_style(p[2]))
+            continue
+        m = re.match(r'namespace\s+(\S+)\s*\{?$', st, re.I)
+        if m:
+            groups[m.group(1)] = {'title': m.group(1), 'parent': ns[-1]}
+            ns.append(m.group(1))
+            continue
+        if st == '}':
+            if len(ns) > 1:
+                ns.pop()
+            continue
+        m = re.match(r'class\s+(\S+?)(?:\s*\[\s*"([^"]*)"\s*\])?\s*(\{)?\s*(\})?$', st, re.I)
+        if m:
+            c = cls(m.group(1))
+            if m.group(2):
+                classes[c]['label'] = _mm_text(m.group(2))
+            if m.group(3) and not m.group(4):
+                while i < len(body) and body[i] != '}':
+                    member(c, body[i])
+                    i += 1
+                i += 1
+            continue
+        m = re.match(r'<<(.+?)>>\s*(\S+)$', st)
+        if m:
+            classes[cls(m.group(2))]['ann'].append(m.group(1))
+            continue
+        m = re.match(r'note\s+for\s+(\S+)\s+"(.*)"$', st, re.I)
+        if m:
+            notes.append((cls(m.group(1)), _mm_text(m.group(2))))
+            continue
+        if re.match(r'note\s+"', st, re.I):
+            continue
+        m = rel_re.match(st)
+        if m:
+            a, ca, op, cb, b, label = m.groups()
+            rels.append({'a': cls(a), 'b': cls(b), 'op': op, 'ca': ca, 'cb': cb, 'label': _mm_text(label or '')})
+            continue
+        m = re.match(r'(\S+?)\s*:\s*(.+)$', st)
+        if m:
+            member(cls(m.group(1)), m.group(2))
+    if not order:
+        return None
+    APT = 9.0
+    nodes = {}
+    for c in order:
+        d = classes[c]
+        head = ['<<%s>>' % a for a in d['ann']]
+        name = d['label'] + ('<%s>' % d['generic'] if d['generic'] else '')
+        hw = max([_mm_w(h, APT) for h in head] + [_mm_w(name, _MM_TEXT_PT, True)])
+        hh = len(head) * 1.2 * APT * _MM_PT + _MM_TEXT_PT * _MM_PT
+        aw, ah = _mm_text_size(d['attrs'], APT) if d['attrs'] else (0, 0)
+        mw, mh = _mm_text_size(d['methods'], APT) if d['methods'] else (0, 0)
+        w = max(hw, aw, mw) + 0.5
+        h = hh + 0.36 + (ah + 0.24 if d['attrs'] else 0.16) + (mh + 0.24 if d['methods'] else 0.16)
+        st = {}
+        for s in styles.get(c, []):
+            st.update(cdefs.get(s, {}) if isinstance(s, str) else s)
+        nodes[c] = {'label': name, 'shape': 'rect', 'style': st, 'size': (max(w, 1.8), h),
+                    'parts': (head, name, hh, d['attrs'], ah, d['methods'], mh)}
+
+    def draw_node(cv, n, cx, cy, w, h):
+        head, name, hh, attrs, ah, methods, mh = nodes[n]['parts']
+        lk = _mm_node_look(nodes[n])
+        x0, top = cx - w / 2, cy - h / 2
+        cv.shape('rect', cx, cy, w, h, lk['fill'], lk['stroke'], lk['width'], lk['dash'])
+        y = top + 0.18
+        for a in head:
+            cv.text(cx, y + APT * _MM_PT / 2, [a], APT, colour=lk['colour'])
+            y += 1.2 * APT * _MM_PT
+        cv.text(cx, y + _MM_TEXT_PT * _MM_PT / 2, [name], _MM_TEXT_PT, bold=True, colour=lk['colour'])
+        y = top + hh + 0.36
+        cv.line([(x0, y), (x0 + w, y)], colour=lk['stroke'], width=0.02, z=3)
+        if attrs:
+            cv.text(x0 + 0.25, y + 0.12 + ah / 2, attrs, APT, align='l', colour=lk['colour'])
+            y += ah + 0.24
+        else:
+            y += 0.16
+        cv.line([(x0, y), (x0 + w, y)], colour=lk['stroke'], width=0.02, z=3)
+        if methods:
+            cv.text(x0 + 0.25, y + 0.12 + mh / 2, methods, APT, align='l', colour=lk['colour'])
+        return True
+    ops = {   # operator: (dashed, marker at a, marker at b)
+        '<|--': (False, 'triangle', None), '--|>': (False, None, 'triangle'), '*--': (False, 'diamond', None),
+        '--*': (False, None, 'diamond'), 'o--': (False, 'odiamond', None), '--o': (False, None, 'odiamond'),
+        '<--': (False, 'vee', None), '-->': (False, None, 'vee'), '<..': (True, 'vee', None), '..>': (True, None, 'vee'),
+        '..|>': (True, None, 'triangle'), '<|..': (True, 'triangle', None), '--': (False, None, None),
+        '..': (True, None, None), '()--': (False, 'lollipop', None), '--()': (False, None, 'lollipop')}
+    edges = []
+    for r in rels:
+        dashed, ma, mb = ops[r['op']]
+        edges.append({'a': r['a'], 'b': r['b'], 'label': r['label'], 'arrow': 'no', 'dashed': dashed,
+                      'ma': ma, 'mb': mb, 'ca': r['ca'], 'cb': r['cb']})
+    return _mm_draw_rel(src, nodes, order, edges, groups, node_group, direction, draw_node, notes)
+
+
+def _mm_draw_rel(src, nodes, order, edges, groups, node_group, direction, draw_node, notes=()):
+    """class and ER diagrams: the layered layout, then each line's end markers and the words at its ends"""
+    cv = _MMCanvas()
+    plain = [dict(e, ma=None, mb=None, room=1.0 if e.get('ca') or e.get('cb') else 0.4 if e.get('ma') or e.get('mb') else 0)
+             for e in edges]
+    horiz = direction in ('LR', 'RL')
+    note_room = {}
+    note_sz = []
+    for n, text in notes:
+        lines = _mm_label_lines(text, 30)
+        tw, th = _mm_text_size(lines, 9)
+        note_sz.append((n, lines, tw + 0.4, th + 0.3))
+        note_room[n] = note_room.get(n, 0) + 0.5 + ((th + 0.3) if horiz else (tw + 0.4))
+    lay, sizes = _mm_draw_layered(cv, nodes, order, plain, groups, node_group, direction, draw_node=draw_node,
+                                  side_room=note_room)
+    # the lines were drawn plain: draw them again with their markers (the plain ones removed)
+    cv.items = [it for it in cv.items if it[2] != 'line' or it[0] != 1]
+    C = lay['centres']
+    pairs = {}
+    for ei, e in enumerate(edges):
+        if ei in lay['paths'] and len(lay['paths'][ei]) == 2:
+            pairs.setdefault(frozenset((e['a'], e['b'])), []).append(ei)
+    offset = {}
+    for eis in pairs.values():
+        for k, ei in enumerate(eis):
+            offset[ei] = (k - (len(eis) - 1) / 2) * 0.3
+    for ei, e in enumerate(edges):
+        if ei not in lay['paths'] or e['a'] == e['b']:
+            continue
+        pts = [tuple(p) for p in lay['paths'][ei]]
+        if offset.get(ei):
+            (ax, ay), (bx, by) = pts
+            L = _mmath.hypot(bx - ax, by - ay) or 1
+            o = offset[ei] * (-1 if str(e['a']) > str(e['b']) else 1)
+            pts = [(ax - (by - ay) / L * o, ay + (bx - ax) / L * o), (bx - (by - ay) / L * o, by + (bx - ax) / L * o)]
+        for k, end in ((0, 'a'), (-1, 'b')):
+            n = e[end]
+            w, h = sizes[n]
+            nb = pts[1] if k == 0 else pts[-2]
+            pts[k] = _mm_clip(nb, pts[k], 'rect', C[n][0], C[n][1], w, h)
+        a_stop = _mm_end_marker(cv, pts[0], pts[1], e['ma']) if e['ma'] else pts[0]
+        b_stop = _mm_end_marker(cv, pts[-1], pts[-2], e['mb']) if e['mb'] else pts[-1]
+        cv.line([a_stop] + pts[1:-1] + [b_stop], dash='dashed' if e['dashed'] else None)
+        for k, key in ((0, 'ca'), (-1, 'cb')):        # the words at the ends (cardinalities)
+            if e.get(key):
+                p, q = pts[k], pts[1] if k == 0 else pts[-2]
+                L = _mmath.hypot(q[0] - p[0], q[1] - p[1]) or 1
+                ux, uy = (q[0] - p[0]) / L, (q[1] - p[1]) / L
+                tw, th = _mm_text_size([e[key]], 8.5)
+                side = 0.12 + max(tw, th) / 2
+                cv.text(p[0] + ux * (0.55 + th / 2) - uy * side, p[1] + uy * (0.55 + th / 2) + ux * side, [e[key]], 8.5,
+                        colour='rgb 0.25 0.28 0.35')
+    placed = {}
+    for n, lines, w, h in note_sz:                   # notes beside their boxes, in the room left for them
+        if n not in C:
+            continue
+        (cx, cy), (nw, nh) = C[n], sizes[n]
+        k = placed.get(n, lay['self_room'].get(n, 0))
+        if horiz:
+            x, y = cx, cy + nh / 2 + 0.5 + k + h / 2
+            a, b = (cx, cy + nh / 2), (x, y - h / 2)
+            placed[n] = k + h + 0.5
+        else:
+            x, y = cx + nw / 2 + 0.5 + k + w / 2, cy
+            a, b = (cx + nw / 2, cy), (x - w / 2, y)
+            placed[n] = k + w + 0.5
+        cv.line([a, b], dash='dashed', colour=_MM_NOTE_LINE, width=0.02)
+        cv.shape('folded', x, y, w, h, _MM_NOTE_FILL, _MM_NOTE_LINE, 0.022, z=3)
+        cv.text(x, y, lines, 9)
+    _mm_add_title(cv, _mm_title(src))
+    return cv
+
+
+def _mm_erdiagram(src: str):
+    body = _mm_body_lines(src)
+    ents, order, rels, direction = {}, [], [], 'TD'
+    styles, cdefs = {}, {}
+
+    def ent(name):
+        name = name.strip().strip('"')
+        m = re.match(r'(.*?)\s*\[\s*"?(.*?)"?\s*\]$', name)
+        alias = None
+        if m:
+            name, alias = m.group(1), m.group(2)
+        m = re.match(r'(.*?):::\s*([\w-]+)$', name)
+        if m:
+            name = m.group(1).strip()
+            styles.setdefault(name, []).append(m.group(2))
+        if name not in ents:
+            ents[name] = {'attrs': [], 'label': name}
+            order.append(name)
+        if alias:
+            ents[name]['label'] = alias
+        return name
+    card = {'||': '1', '|o': '01', 'o|': '01', '}|': '1n', '|{': '1n', '}o': '0n', 'o{': '0n'}
+    words = {'only one': '1', 'one': '1', '1': '1', 'zero or one': '01', 'one or zero': '01',
+             'one or more': '1n', 'one or many': '1n', 'many(1)': '1n', '1+': '1n',
+             'zero or more': '0n', 'zero or many': '0n', 'many(0)': '0n', '0+': '0n'}
+    rel_re = re.compile(r'^(.+?)\s+(\|\||\|o|o\||\}\||\}o)(--|\.\.)(\|\||\|o|o\||\|\{|o\{)\s+(.+?)\s*:\s*(.*)$')
+    i = 0
+    while i < len(body):
+        st = body[i]
+        i += 1
+        low = st.lower()
+        if low.startswith('direction '):
+            d = st.split()[1].upper()
+            direction = {'TB': 'TD'}.get(d, d)
+            continue
+        if low.startswith(('acctitle', 'accdescr', 'title')):
+            continue
+        if low.startswith('classdef '):
+            p = st.split(None, 2)
+            if len(p) == 3:
+                for c in p[1].split(','):
+                    cdefs[c] = _mm_style(p[2])
+            continue
+        if low.startswith('style '):
+            p = st.split(None, 2)
+            if len(p) == 3:
+                for n in p[1].split(','):
+                    styles.setdefault(ent(n), []).append(_mm_style(p[2]))
+            continue
+        if low.startswith('class '):
+            p = st.split()
+            if len(p) >= 3:
+                for n in p[1].split(','):
+                    styles.setdefault(ent(n), []).append(p[2])
+            continue
+        m = re.match(r'(.+?)\s*\{\s*$', st)
+        if m:
+            e = ent(m.group(1))
+            while i < len(body) and body[i] != '}':
+                parts = re.match(r'(\S+)\s+(\S+)((?:\s+(?:PK|FK|UK)\s*,?)*)\s*(?:"(.*)")?\s*$', body[i])
+                if parts:
+                    keys = re.sub(r'\s+', '', parts.group(3) or '').replace(',', ', ')
+                    ents[e]['attrs'].append((parts.group(1), parts.group(2), keys, _mm_text(parts.group(4) or '')))
+                i += 1
+            i += 1
+            continue
+        m = rel_re.match(st)
+        if m:
+            a, ca, line, cb, b, label = m.groups()
+            rels.append((ent(a), card[ca], line == '..', card[cb], ent(b), _mm_text(label.strip().strip('"'))))
+            continue
+        m = re.match(r'(.+?)\s+(only one|zero or one|one or zero|one or more|one or many|many\(1\)|1\+|zero or more|'
+                     r'zero or many|many\(0\)|0\+|one|1)\s+(to|optionally to)\s+(only one|zero or one|one or zero|'
+                     r'one or more|one or many|many\(1\)|1\+|zero or more|zero or many|many\(0\)|0\+|one|1)\s+(.+?)\s*:\s*(.*)$',
+                     st, re.I)
+        if m:
+            a, ca, to, cb, b, label = m.groups()
+            rels.append((ent(a), words[ca.lower()], to.lower() != 'to', words[cb.lower()], ent(b),
+                         _mm_text(label.strip().strip('"'))))
+            continue
+        if re.match(r'^[\w-]+$', st):
+            ent(st)
+    if not order:
+        return None
+    APT = 9.0
+    nodes = {}
+    for n in order:
+        d = ents[n]
+        cols = [[a[k] for a in d['attrs']] for k in range(4)]
+        cw = [max([_mm_line_w(x, APT, k == 2) for x in col] + [0]) for k, col in enumerate(cols)]
+        name_w = _mm_w(d['label'], _MM_TEXT_PT, True) + 0.6
+        rows_w = sum(c + 0.3 for c in cw if c > 0) + 0.2
+        w = max(name_w, rows_w, 1.8)
+        hh = _MM_TEXT_PT * _MM_PT + 0.36
+        h = hh + len(d['attrs']) * 0.46 + (0.12 if d['attrs'] else 0)
+        st = {}
+        for s in styles.get(n, []):
+            st.update(cdefs.get(s, {}) if isinstance(s, str) else s)
+        nodes[n] = {'label': d['label'], 'shape': 'rect', 'style': st, 'size': (w, h), 'cw': cw, 'hh': hh}
+
+    def draw_node(cv, n, cx, cy, w, h):
+        nd = nodes[n]
+        lk = _mm_node_look(nd)
+        x0, top = cx - w / 2, cy - h / 2
+        cv.shape('rect', cx, cy, w, h, 'rgb 1 1 1' if ents[n]['attrs'] else lk['fill'], lk['stroke'], lk['width'], lk['dash'])
+        if ents[n]['attrs']:
+            cv.shape('rect', cx, top + nd['hh'] / 2, w, nd['hh'], lk['fill'], lk['stroke'], lk['width'], z=2)
+        cv.text(cx, top + nd['hh'] / 2, [nd['label']], _MM_TEXT_PT, bold=True, colour=lk['colour'])
+        y = top + nd['hh'] + 0.06
+        for k, a in enumerate(ents[n]['attrs']):
+            if k % 2 == 1:
+                cv.shape('rect', cx, y + 0.23, w - 0.06, 0.46, 'rgb 0.96 0.965 0.98', 'rgb 0.96 0.965 0.98', 0.005, z=2)
+            x = x0 + 0.2
+            for j, txt in enumerate(a):
+                if nd['cw'][j] <= 0:
+                    continue
+                if txt:
+                    cv.text(x, y + 0.23, [txt], APT, bold=(j == 2), align='l',
+                            colour='rgb 0.35 0.38 0.45' if j in (0, 3) else None)
+                x += nd['cw'][j] + 0.3
+            y += 0.46
+        return True
+    edges = [{'a': a, 'b': b, 'label': label, 'arrow': 'no', 'dashed': dashed, 'ma': ca, 'mb': cb}
+             for a, ca, dashed, cb, b, label in rels]
+    return _mm_draw_rel(src, nodes, order, edges, {}, {}, direction, draw_node)
 
 
 # --- the diagram as Lout ----------------------------------------------------------------------------------------
